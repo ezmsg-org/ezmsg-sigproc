@@ -818,7 +818,7 @@ def test_shape_change_through_settings_relabels_and_rederives_config_id():
     assert after.config_id not in (0, before.config_id)
 
     # Back to square: no output axis is derived, so the input's labels pass through.
-    xformer.update_settings(AffineTransformSettings(weights=np.eye(3).tolist(), axis="ch"))
+    xformer.update_settings(AffineTransformSettings(weights=np.eye(3), axis="ch"))
     square = xformer(msg_in)
     assert [str(x) for x in square.axes["ch"].data] == ["A", "B", "C"]
     assert square.config_id not in (0, before.config_id, after.config_id)
