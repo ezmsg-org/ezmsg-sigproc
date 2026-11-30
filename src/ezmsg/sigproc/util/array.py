@@ -47,10 +47,14 @@ def xp_copy(arr):
     """Return an independent copy of ``arr``, portable across backends.
 
     Use when retaining a *slice* of a large array beyond the lifetime of the
-    original: a view would keep the whole parent buffer alive. Dispatches to the
-    Array API ``asarray(copy=True)`` where supported, else the namespace's own
-    constructor (MLX's ``mx.array`` copies), else ``.copy()``.
+    original: a view would keep the whole parent buffer alive. Dispatches to
+    ``.copy("K")`` for plain NumPy arrays (avoiding ``get_namespace`` dispatch
+    on hot paths while preserving memory order), else the Array API
+    ``asarray(copy=True)`` where supported, else the namespace's own constructor
+    (MLX's ``mx.array`` copies), else ``.copy()``.
     """
+    if type(arr) is np.ndarray:
+        return arr.copy("K")
     xp = get_namespace(arr)
     try:
         return xp.asarray(arr, copy=True)

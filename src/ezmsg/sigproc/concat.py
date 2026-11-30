@@ -542,6 +542,7 @@ class ConcatState:
     memo_b: _FingerprintMemo = field(default_factory=_FingerprintMemo)
     segments: SegmentJoin = field(default_factory=SegmentJoin)
     configs: ConfigJoin = field(default_factory=ConfigJoin)
+    config_own: tuple = ()
     held_a: AxisArray | None = None
     last_a: AxisArray | None = None
     last_b: AxisArray | None = None
@@ -637,9 +638,6 @@ class ConcatProcessor:
         # not, hence the membership check.
         stream_dim = a.stream_dim if a.stream_dim in a.dims else None
         self._state.segments.update(a=a.segment, b=b.segment)
-        # The merged concat axis also depends on attrs promoted into it, which no input id covers.
-        merged = self._state.merged_concat_axis
-        own = (concat_dim, self.settings.new_key, None if merged is None else merged.fingerprint)
         return AxisArray(
             data,
             dims=list(a.dims),
@@ -648,7 +646,7 @@ class ConcatProcessor:
             attrs=attrs,
             stream_dim=stream_dim,
             segment=self._state.segments.segment,
-            config_id=self._state.configs.update(a.config_id, b.config_id, own=own),
+            config_id=self._state.configs.update(a.config_id, b.config_id, own=self._state.config_own),
         )
 
     def _fingerprint(self, msg: AxisArray, memo: _FingerprintMemo | None = None) -> tuple:
@@ -759,8 +757,11 @@ class ConcatProcessor:
             )
         self._state.merged_attrs = equal_attrs
 
-        if self._state.merged_concat_axis is not None:
-            with_fingerprint(self._state.merged_concat_axis)
+        merged = self._state.merged_concat_axis
+        if merged is not None:
+            with_fingerprint(merged)
+        # The merged concat axis also depends on attrs promoted into it, which no input id covers.
+        self._state.config_own = (concat_dim, self.settings.new_key, None if merged is None else merged.fingerprint)
 
         self._state.cached_axes = _build_cached_axes(
             a,
