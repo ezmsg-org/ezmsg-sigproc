@@ -804,10 +804,10 @@ def _b_cases():
     band = k(cutoff=[10.0, 20.0], ripple=40.0, width=5.0, pass_zero=False)
     return {
         "AffineTransformTransformer": (
-            lambda: affinetransform.AffineTransformTransformer(weights=np.eye(3).tolist()),
+            lambda: affinetransform.AffineTransformTransformer(weights=np.eye(3)),
             stream,
-            {"weights": np.ones((3, 2)).tolist()},
-            {"weights": (2 * np.eye(3)).tolist()},
+            {"weights": np.ones((3, 2))},
+            {"weights": 2 * np.eye(3)},
             run,
         ),
         "RangedAggregateTransformer": (

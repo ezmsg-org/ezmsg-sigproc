@@ -19,6 +19,7 @@ from ezmsg.baseproc import (
     BaseStatefulTransformer,
     BaseTransformer,
     BaseTransformerUnit,
+    guess_stream_dim,
     processor_state,
     resolve_feature_dim,
 )
@@ -270,7 +271,10 @@ class RangedAggregateTransformer(
     def _reset_state(self, message: AxisArray) -> None:
         axis = self.settings.axis or resolve_feature_dim(message, 0)
         # The stream dim, as the reset hash resolves it: its offset is left out, so ax_vec would go stale.
-        if axis in (self.STREAMING_DIMS if message.stream_dim is None else (message.stream_dim,)):
+        stream_dim = message.stream_dim
+        if stream_dim is None:
+            stream_dim = guess_stream_dim(message, self.STREAMING_DIMS)
+        if axis == stream_dim:
             raise ValueError(
                 f"RangedAggregate cannot aggregate along the stream dim {axis!r}: its coordinates change "
                 "with every message. Set axis to a feature axis such as 'freq' or 'ch'."
