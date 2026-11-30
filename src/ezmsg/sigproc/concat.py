@@ -552,6 +552,12 @@ class ConcatProcessor:
 
     Uses FIFO queue pairing (like :class:`~ezmsg.sigproc.math.add.AddProcessor`).
     No time-alignment or buffering — inputs are assumed pre-synchronized.
+
+    ``attrs`` equal on both inputs are passed through. Scalar attrs that differ
+    (or are present on one side only) become per-element fields on the concat
+    axis. An equal array attr with one entry per concat-axis element raises,
+    since it cannot be told apart from a whole-message value: put per-element
+    metadata on the axis (a ``CoordinateAxis`` field), not in ``attrs``.
     """
 
     def __init__(self, settings: ConcatSettings):
@@ -730,15 +736,17 @@ class ConcatProcessor:
         # or partially-present keys are promoted to per-element fields on the
         # concat axis.
         equal_attrs, promote_a, promote_b = _classify_attrs(a.attrs, b.attrs)
+        n_a = a.data.shape[a.dims.index(concat_dim)] if concat_dim in a.dims else 1
+        n_b = b.data.shape[b.dims.index(concat_dim)] if concat_dim in b.dims else 1
+        for k, v in equal_attrs.items():
+            # An array with one entry per concat-axis element would be left with n_a entries on n_a + n_b elements.
+            if concat_dim in a.dims and isinstance(v, np.ndarray) and v.ndim > 0 and v.shape[0] == n_a:
+                raise ValueError(
+                    f"attrs[{k!r}] has one entry per {concat_dim!r} element on both inputs, so Concat cannot "
+                    f"tell whether it describes each element or the whole message. Put per-element values "
+                    f"on the {concat_dim!r} axis (a CoordinateAxis field) instead of in attrs."
+                )
         if promote_a or promote_b:
-            if concat_dim in a.dims:
-                n_a = a.data.shape[a.dims.index(concat_dim)]
-            else:
-                n_a = 1
-            if concat_dim in b.dims:
-                n_b = b.data.shape[b.dims.index(concat_dim)]
-            else:
-                n_b = 1
             ref_axis = ax_a if ax_a is not None else ax_b
             self._state.merged_concat_axis = _apply_promoted_attrs(
                 self._state.merged_concat_axis,
