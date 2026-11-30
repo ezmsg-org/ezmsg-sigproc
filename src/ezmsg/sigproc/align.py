@@ -271,7 +271,11 @@ class AlignAlongAxisProcessor(
             self._state.aligned = True
 
         seg = self._segments.segment
-        return replace(aa_a, segment=seg), replace(aa_b, segment=seg)
+        if aa_a.segment != seg:
+            aa_a = replace(aa_a, segment=seg)
+        if aa_b.segment != seg:
+            aa_b = replace(aa_b, segment=seg)
+        return aa_a, aa_b
 
 
 class AlignAlongAxis(ez.Unit):
