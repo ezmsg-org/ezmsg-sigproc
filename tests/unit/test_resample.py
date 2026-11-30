@@ -291,3 +291,30 @@ def test_resample_empty_first_message_on_either_input(coord):
         np.testing.assert_array_equal(out.data, ref.data)
         if ref.data.size:
             assert out.axes["time"] == ref.axes["time"]
+
+
+@pytest.mark.parametrize("fill_value", ["extrapolate", "last"])
+def test_max_chunk_delay_extrapolates_once_input_stops(fill_value):
+    """#179: after max_chunk_delay without input, output extends past the input's end, once."""
+    import time
+
+    from ezmsg.sigproc.resample import ResampleSettings
+
+    def chunk(offset):
+        t = offset + np.arange(30) / 100.0
+        return AxisArray(t[:, None], dims=["time", "ch"], axes={"time": AxisArray.TimeAxis(fs=100.0, offset=offset)})
+
+    proc = ResampleProcessor(
+        ResampleSettings(resample_rate=90.0, buffer_duration=4.0, max_chunk_delay=0.05, fill_value=fill_value)
+    )
+    for i in range(5):
+        proc(chunk(i * 0.3))
+        next(proc)
+    time.sleep(0.06)
+    out = next(proc)
+    assert out.data.shape[0] > 0
+    assert out.axes["time"].value(0) > 1.49  # past the last input sample
+    if fill_value == "last":
+        np.testing.assert_allclose(out.data, 1.49)
+    time.sleep(0.06)
+    assert next(proc).data.shape[0] == 0  # a second timeout adds nothing
