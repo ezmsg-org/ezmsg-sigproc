@@ -139,9 +139,7 @@ def test_window_system(
     if newaxis is None:
         offsets = np.array([_.axes["time"].offset for _ in messages])
     else:
-        offsets = np.hstack(
-            [_.axes[newaxis].offset + _.axes[newaxis].gain * np.arange(_.data.shape[0]) for _ in messages]
-        )
+        offsets = np.hstack([_.axes[newaxis].value(np.arange(_.data.shape[0])) for _ in messages])
 
     # If this test was performed in "one-to-one" mode, we should
     # have one window output per message pushed to Window

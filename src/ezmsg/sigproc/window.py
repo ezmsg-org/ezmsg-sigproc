@@ -5,6 +5,7 @@ import traceback
 import typing
 
 import ezmsg.core as ez
+import numpy as np
 import numpy.typing as npt
 import sparse
 from array_api_compat import get_namespace, is_pydata_sparse_namespace
@@ -190,7 +191,8 @@ class WindowTransformer(BaseStatefulTransformer[WindowSettings, AxisArray, AxisA
             newaxis: New axis on which windows are delimited, immediately
                 preceding the target windowed axis. The data length along newaxis may be 0 if
                 this most recent push did not provide enough data for a new window.
-                If window_shift is None then the newaxis length will always be 1.
+                If window_shift is None then the newaxis length will always be 1, and newaxis is a
+                CoordinateAxis holding that window's start time.
             window_dur: The duration of the window in seconds.
                 If None, the function acts as a passthrough and all other parameters are ignored.
             window_shift: The shift of the window in seconds.
@@ -336,11 +338,17 @@ class WindowTransformer(BaseStatefulTransformer[WindowSettings, AxisArray, AxisA
             self._state.out_stream_dim = message.stream_dim
         else:
             self._state.out_dims = list(message.dims[:axis_idx]) + [_newaxis] + list(message.dims[axis_idx:])
-            self._state.out_newaxis = replace(
-                axis_info,
-                gain=0.0 if self.settings.window_shift is None else axis_info.gain * self._state.window_shift_samples,
-                offset=0.0,  # offset modified per-msg below
-            )
+            if self.settings.window_shift is None:
+                # 1:1 mode has no regular window step; the window times are filled in per message below.
+                self._state.out_newaxis = AxisArray.CoordinateAxis(
+                    data=np.zeros(0), dims=[_newaxis], unit=axis_info.unit
+                )
+            else:
+                self._state.out_newaxis = replace(
+                    axis_info,
+                    gain=axis_info.gain * self._state.window_shift_samples,
+                    offset=0.0,  # offset modified per-msg below
+                )
             # Successive messages now append along `newaxis`: its length is the
             # number of windows this message happened to yield, while the target
             # axis has become a fixed-length within-window axis. Declaring it
@@ -361,7 +369,11 @@ class WindowTransformer(BaseStatefulTransformer[WindowSettings, AxisArray, AxisA
         st = self._state
         st.out_axis = replace(axis_info, offset=anchored_offset)
         st.configs = ConfigChain(
-            tuple(st.out_dims), st.window_samples, st.out_newaxis.gain, anchored_offset, st.out_stream_dim
+            tuple(st.out_dims),
+            st.window_samples,
+            getattr(st.out_newaxis, "gain", 0.0),
+            anchored_offset,
+            st.out_stream_dim,
         )
 
     def update_settings(self, new_settings: WindowSettings) -> None:
@@ -507,7 +519,12 @@ class WindowTransformer(BaseStatefulTransformer[WindowSettings, AxisArray, AxisA
 
         # Shift by as much as the anchor moved the target axis, so each sample keeps its absolute time.
         win_offset -= self._state.out_axis.offset
-        self._state.out_newaxis = replace(self._state.out_newaxis, offset=win_offset)
+        if hasattr(self._state.out_newaxis, "data"):
+            # 1:1 mode: zero or one window, at win_offset.
+            n_win = out_dat.shape[axis_idx]
+            self._state.out_newaxis = replace(self._state.out_newaxis, data=np.full(n_win, win_offset))
+        else:
+            self._state.out_newaxis = replace(self._state.out_newaxis, offset=win_offset)
 
         msg_out = replace(
             message,
