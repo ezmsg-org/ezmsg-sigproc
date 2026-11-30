@@ -470,8 +470,10 @@ def test_argmin_matches_ranged_aggregate_semantics():
         axis="time", bin_duration=0.02, operation=AggregationFunction.ARGMIN, fractional=False
     )(copy.deepcopy(msg))
     # Same two groups, expressed as coordinate bands: [0, 0.019] and [0.02, 0.039].
-    # RangedAggregate refuses the stream dim, so give it the same samples on a fixed "x" axis.
-    fixed = AxisArray(msg.data, dims=["x", "ch"], axes={"x": msg.axes["time"]}, key=msg.key)
+    # RangedAggregate refuses the stream dim, so give it the same samples on a fixed "x" axis,
+    # unitless so it is not guessed as the stream dim the way a seconds axis would be.
+    x_axis = AxisArray.LinearAxis(gain=msg.axes["time"].gain, offset=msg.axes["time"].offset)
+    fixed = AxisArray(msg.data, dims=["x", "ch"], axes={"x": x_axis}, key=msg.key)
     ranged = RangedAggregateTransformer(
         RangedAggregateSettings(
             axis="x",

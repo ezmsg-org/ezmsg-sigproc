@@ -862,13 +862,23 @@ class TestAttrsMerge:
             b = _msg_with_attrs(np.ones((5, 2)), ch_labels=["B0", "B1"], attrs=attrs_b)
             return proc._concat(a, b)
 
-        gain = np.array([0.25, 0.50])
+        # Three entries on two-channel inputs: not one per channel, so it describes the whole message.
+        gain = np.array([0.25, 0.50, 0.75])
         assert concat(gain, gain.copy()).attrs["gain"] is gain
         # A value that changes on both sides, by less than repr() shows, is not served from the cache.
         new_gain = gain + 1e-12
         assert concat(new_gain, new_gain.copy()).attrs["meta"]["gain"] is new_gain
         with pytest.raises(TypeError, match="unsupported value type"):
             concat(gain, gain * 2)
+
+    def test_equal_per_element_array_attr_raises(self):
+        """An equal array with one entry per concat-axis element is ambiguous (#284)."""
+        proc = ConcatProcessor(ConcatSettings(axis="ch"))
+        gain = np.array([0.25, 0.50])
+        a = _msg_with_attrs(np.ones((5, 2)), ch_labels=["A0", "A1"], attrs={"gain": gain})
+        b = _msg_with_attrs(np.ones((5, 2)), ch_labels=["B0", "B1"], attrs={"gain": gain.copy()})
+        with pytest.raises(ValueError, match="one entry per 'ch' element"):
+            proc._concat(a, b)
 
     def test_new_axis_promotion(self):
         """Promotion across a new axis: each input contributes 1 element."""

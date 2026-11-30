@@ -122,7 +122,10 @@ def test_window_generator(
         assert msg.axes["time"].gain == 1 / fs
         assert msg.dims == expected_dims
         assert (newaxis or "win") in msg.axes
-        assert msg.axes[(newaxis or "win")].gain == (0.0 if win_shift is None else shift_len / fs)
+        if win_shift is None:
+            assert hasattr(msg.axes[newaxis or "win"], "data")  # CoordinateAxis: 1:1 windows have no regular step
+        else:
+            assert msg.axes[(newaxis or "win")].gain == shift_len / fs
 
     result = np.concatenate([_.data for _ in out_msgs], win_ax)
     offsets = np.hstack([_.axes[newaxis or "win"].value(np.arange(_.data.shape[win_ax])) for _ in out_msgs])

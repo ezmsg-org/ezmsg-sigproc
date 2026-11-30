@@ -140,7 +140,7 @@ class SamplerTransformer(BaseStatefulTransformer[SamplerSettings, AxisArray, Axi
             # We know we have enough data in the buffer to satisfy this trigger.
             buff_idx = self._state.buffer.axis_searchsorted(trig_range, side="right")
             self._state.buffer.seek(buff_idx[0])  # FFWD to starting position.
-            buff_axarr = self._state.buffer.peek(buff_idx[1] - buff_idx[0])
+            buff_axarr = self._state.buffer.peek(buff_idx[1] - buff_idx[0], copy=True)
             self._state.buffer.seek(-buff_idx[0])  # Rewind it back.
             # Note: buffer will trim itself as needed based on buffer_dur.
 

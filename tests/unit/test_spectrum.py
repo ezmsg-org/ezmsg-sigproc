@@ -399,3 +399,60 @@ def test_spectrum_benchmark(backend, n_channels, benchmark):
         import mlx.core as mx
 
         assert isinstance(result.data, mx.array)
+
+
+@pytest.mark.parametrize("norm", ["forward", "backward", "ortho"])
+@pytest.mark.parametrize("nfft", [None, 40, 49, 64, 65])
+@pytest.mark.parametrize("output", [SpectralOutput.POSITIVE, SpectralOutput.FULL])
+def test_power_is_periodogram_density(output, nfft, norm):
+    """#285: power is scipy's density whatever norm and nfft are; POSITIVE of real input is one-sided."""
+    fs = 100.0
+    x = np.random.default_rng(0).standard_normal((50, 2))
+    msg = AxisArray(x, dims=["time", "ch"], axes={"time": AxisArray.TimeAxis(fs=fs)})
+    out = SpectrumTransformer(
+        SpectrumSettings(
+            window=WindowFunction.HANNING,
+            transform=SpectralTransform.REL_POWER,
+            output=output,
+            do_fftshift=False,
+            norm=norm,
+            nfft=nfft,
+        )
+    )(msg)
+    _, ref = sps.periodogram(
+        x,
+        fs=fs,
+        window=np.hanning(min(nfft or 50, 50)),
+        nfft=nfft,
+        detrend=False,
+        return_onesided=output == SpectralOutput.POSITIVE,
+        axis=0,
+    )
+    np.testing.assert_allclose(out.data, ref, rtol=1e-10)
+
+
+def test_db_is_log_of_density():
+    """REL_DB is 10*log10 of the REL_POWER density."""
+    x = np.random.default_rng(1).standard_normal((64, 3)).astype(np.float32)
+    msg = AxisArray(x, dims=["time", "ch"], axes={"time": AxisArray.TimeAxis(fs=250.0)})
+    power = SpectrumTransformer(SpectrumSettings(transform=SpectralTransform.REL_POWER))(msg)
+    db = SpectrumTransformer(SpectrumSettings(transform=SpectralTransform.REL_DB))(msg)
+    np.testing.assert_allclose(db.data, 10 * np.log10(power.data), rtol=1e-6)
+
+
+def test_one_sided_power_integrates_to_variance():
+    """Parseval: the one-sided density summed over frequency is the windowed signal's mean power."""
+    fs = 100.0
+    x = np.random.default_rng(2).standard_normal((1000, 1))
+    msg = AxisArray(x, dims=["time", "ch"], axes={"time": AxisArray.TimeAxis(fs=fs)})
+    out = SpectrumTransformer(SpectrumSettings(window=WindowFunction.NONE, transform=SpectralTransform.REL_POWER))(msg)
+    df = out.axes["freq"].gain
+    np.testing.assert_allclose(out.data.sum() * df, np.mean(x**2), rtol=1e-10)
+
+
+def test_complex_positive_odd_nfft_keeps_top_bin():
+    """#285: complex input, POSITIVE output, odd nfft keeps every positive bin."""
+    x = np.exp(2j * np.pi * np.arange(25)[:, None] / 4)
+    msg = AxisArray(x, dims=["time", "ch"], axes={"time": AxisArray.TimeAxis(fs=100.0)})
+    out = SpectrumTransformer(SpectrumSettings(output=SpectralOutput.POSITIVE, nfft=25))(msg)
+    assert out.data.shape[0] == 13  # 0 .. 48 Hz

@@ -4,6 +4,8 @@ from ezmsg.baseproc import end_of_stream, resolve_stream_dim
 from ezmsg.util.messages.axisarray import AxisArray, chain_config_id
 from ezmsg.util.messages.util import replace
 
+_MISSING = object()
+
 
 class SegmentJoin:
     """Numbers the segments of an output that combines several inputs.
@@ -20,9 +22,17 @@ class SegmentJoin:
 
     def update(self, **segments: int) -> bool:
         """Record each named input's current segment; start a new output segment and return True if any changed."""
-        changed = any(self._inputs.get(name, seg) != seg for name, seg in segments.items())
-        self._inputs.update(segments)
-        self.segment += changed
+        inputs = self._inputs
+        changed = False
+        for name, seg in segments.items():
+            prev = inputs.get(name, _MISSING)
+            if prev is _MISSING:
+                inputs[name] = seg
+            elif prev != seg:
+                inputs[name] = seg
+                changed = True
+        if changed:
+            self.segment += 1
         return changed
 
 
@@ -76,13 +86,14 @@ class ConfigJoin:
 
     def __init__(self) -> None:
         self.config_id = 0
-        self._key: tuple | None = None
+        self._ids: tuple[int, ...] | None = None
+        self._own: tuple = ()
 
     def update(self, *config_ids: int, own: tuple = ()) -> int:
         """Return the output's config_id for these inputs' ids."""
-        key = (config_ids, own)
-        if key != self._key:
-            self._key = key
+        if config_ids != self._ids or (own is not self._own and own != self._own):
+            self._ids = config_ids
+            self._own = own
             self.config_id = chain_config_id(*config_ids, *own) if all(config_ids) else 0
         return self.config_id
 

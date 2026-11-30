@@ -10,6 +10,7 @@ from array_api_compat import get_namespace
 from ezmsg.util.messages.axisarray import AxisArray, CoordinateAxis, LinearAxis, slice_along_axis
 from ezmsg.util.messages.util import replace
 
+from .array import xp_copy
 from .buffer import HybridBuffer
 
 Array = typing.TypeVar("Array")
@@ -357,8 +358,12 @@ class HybridAxisArrayBuffer:
         self._segment = msg.segment
         self._config_id = msg.config_id
 
-    def peek(self, n_samples: int | None = None) -> AxisArray | None:
-        """Retrieves the oldest unread data as a new AxisArray without advancing the read head."""
+    def peek(self, n_samples: int | None = None, copy: bool = False) -> AxisArray | None:
+        """Retrieves the oldest unread data as a new AxisArray without advancing the read head.
+
+        Without ``copy`` the data (and CoordinateAxis values) may be views into the ring buffer,
+        which later writes overwrite. Pass ``copy=True`` for anything that outlives the next write.
+        """
 
         if self._data_buffer is None:
             return None
@@ -369,6 +374,10 @@ class HybridAxisArrayBuffer:
             return None
 
         out_axis = self._axis_buffer.peek(n_samples)
+        if copy:
+            data_array = xp_copy(data_array)
+            if hasattr(out_axis, "data"):
+                out_axis = replace(out_axis, data=xp_copy(out_axis.data))
 
         return replace(
             self._template_msg,
@@ -406,7 +415,8 @@ class HybridAxisArrayBuffer:
 
     def read(self, n_samples: int | None = None) -> AxisArray | None:
         """Retrieves the oldest unread data as a new AxisArray and advances the read head."""
-        retrieved_axis_array = self.peek(n_samples)
+        # The read head moves past these samples, so their slots are free to be overwritten: hand out a copy.
+        retrieved_axis_array = self.peek(n_samples, copy=True)
 
         if retrieved_axis_array is None:
             return None

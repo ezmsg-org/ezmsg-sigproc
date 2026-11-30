@@ -676,6 +676,17 @@ def test_ranged_aggregate_rejects_stream_dim(stream_dim):
         xformer(msg)
 
 
+def test_ranged_aggregate_allows_time_on_undeclared_windows():
+    """Undeclared ``(win, time, ch)``: the stream dim is guessed as ``win``, so ``time`` is a valid axis."""
+    msg = AxisArray(
+        data=np.ones((2, 10, 3)),
+        dims=["win", "time", "ch"],
+        axes={"win": AxisArray.TimeAxis(fs=10.0), "time": AxisArray.TimeAxis(fs=100.0)},
+    )
+    out = RangedAggregateTransformer(RangedAggregateSettings(axis="time", bands=[(0.0, 0.05)]))(msg)
+    assert out.data.shape == (2, 1, 3)
+
+
 # ---- shared slice runner ----------------------------------------------------
 
 

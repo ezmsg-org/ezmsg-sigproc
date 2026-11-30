@@ -78,3 +78,43 @@ def test_sampler():
     assert all([0 <= _ < 1 / fs for _ in latencies])
     # Check the sample trigger value matches the trigger input.
     assert all([_.attrs["trigger"].value == ["Start", "Stop"][ix % 2] for ix, _ in enumerate(samples)])
+
+
+def test_sample_survives_later_writes():
+    """A sample is a copy, not a view into the ring buffer that later writes overwrite."""
+    x = np.arange(1000.0)[:, None]
+
+    def chunk(i):
+        return AxisArray(
+            x[i : i + 100], dims=["time", "ch"], axes={"time": AxisArray.TimeAxis(fs=100.0, offset=i / 100)}
+        )
+
+    proc = SamplerTransformer(SamplerSettings(buffer_dur=1.0, period=(-0.1, 0.2)))
+    proc(chunk(0))
+    proc(SampleTriggerMessage(timestamp=1.5))
+    (sample,) = proc(chunk(100))
+    expected = sample.data.copy()
+    for i in range(200, 1000, 100):
+        proc(chunk(i))
+    np.testing.assert_array_equal(sample.data, expected)
+
+
+def test_sample_irregular_coordinate_axis():
+    """Sampling works along an irregular CoordinateAxis (#44); the sample keeps its timestamps."""
+    rng = np.random.default_rng(0)
+    t = np.cumsum(rng.uniform(0.005, 0.015, size=400))  # ~100 Hz, irregular
+    x = np.arange(400.0)[:, None]
+
+    def chunk(i):
+        sl = slice(i, i + 100)
+        return AxisArray(
+            x[sl], dims=["time", "ch"], axes={"time": AxisArray.CoordinateAxis(data=t[sl], dims=["time"], unit="s")}
+        )
+
+    proc = SamplerTransformer(SamplerSettings(buffer_dur=5.0, period=(-0.1, 0.2)))
+    proc(chunk(0))
+    proc(SampleTriggerMessage(timestamp=t[150]))
+    (sample,) = proc(chunk(100))
+    in_period = (t > t[150] - 0.1) & (t <= t[150] + 0.2)
+    np.testing.assert_array_equal(sample.axes["time"].data, t[in_period])
+    np.testing.assert_array_equal(sample.data[:, 0], x[in_period, 0])

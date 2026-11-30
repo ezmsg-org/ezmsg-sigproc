@@ -65,7 +65,9 @@ class SpectralTransform(OptionsEnum):
     REAL = "Real Component of FFT"
     IMAG = "Imaginary Component of FFT"
     REL_POWER = "Relative Power"
+    """Power spectral density in units**2/Hz, scaled as ``scipy.signal.periodogram(scaling="density")``."""
     REL_DB = "Log Power (Relative dB)"
+    """``10 * log10`` of the :attr:`REL_POWER` density, i.e. dB re 1 unit**2/Hz."""
 
 
 class SpectralOutput(OptionsEnum):
@@ -105,14 +107,18 @@ class SpectrumSettings(ez.Settings):
     """The :obj:`SpectralTransform` to apply to the spectral magnitude."""
 
     output: SpectralOutput = SpectralOutput.POSITIVE
-    """The :obj:`SpectralOutput` format."""
+    """The :obj:`SpectralOutput` format.
+
+    For real input, ``POSITIVE`` power is a one-sided density: every bin but DC (and Nyquist, for
+    even ``nfft``) is doubled to include its negative-frequency twin, as scipy and MNE do, so the
+    density integrates to the signal's power. Complex input and other outputs are two-sided."""
 
     norm: str | None = "forward"
     """
-    Normalization mode. Default "forward" is best used when the inverse transform is not needed,
-      for example when the goal is to get spectral power. Use "backward" (equivalent to None) to not
-      scale the spectrum which is useful when the spectra will be manipulated and possibly inverse-transformed.
-      See numpy.fft.fft for details.
+    FFT normalization mode for the ``RAW_COMPLEX``, ``REAL`` and ``IMAG`` transforms. Use "backward"
+      (equivalent to None) to not scale the spectrum, which is useful when the spectra will be manipulated
+      and possibly inverse-transformed. See numpy.fft.fft for details.
+      Ignored by the power transforms, which are always a density in units**2/Hz.
     """
 
     do_fftshift: bool = True
@@ -124,6 +130,8 @@ class SpectrumSettings(ez.Settings):
     nfft: int | None = None
     """
     The number of points to use for the FFT. If None, the length of the input data is used.
+    If smaller than the input, only the first ``nfft`` samples are windowed and transformed;
+    if larger, the windowed input is zero-padded.
     """
 
 
@@ -162,19 +170,20 @@ class SpectrumTransformer(BaseStatefulTransformer[SpectrumSettings, AxisArray, A
         xp = get_namespace(message.data)
 
         # Pre-calculate windowing (always compute with numpy, then convert to backend)
-        window_np = WINDOWS[self.settings.window](targ_len)
+        # The FFT keeps only the first nfft samples, so size the window (and its power) to those.
+        window_np = WINDOWS[self.settings.window](min(targ_len, nfft))
         shape = [1] * ax_idx + [len(window_np)] + [1] * (message.data.ndim - 1 - ax_idx)
         window = xp.asarray(window_np).reshape(shape)
-        if self.settings.transform != SpectralTransform.RAW_COMPLEX and not (
-            self.settings.transform == SpectralTransform.REAL or self.settings.transform == SpectralTransform.IMAG
-        ):
-            scale = float(xp.sum(window**2.0)) * ax_info.gain
+        b_power = self.settings.transform in (SpectralTransform.REL_POWER, SpectralTransform.REL_DB)
+        if b_power:
+            # Density, as scipy.signal.periodogram: |FFT(x * w)|**2 / (fs * sum(w**2)), from an unnormalized FFT.
+            scale = float(xp.sum(window**2.0)) / ax_info.gain
 
         if self.settings.window != WindowFunction.NONE:
             self.state.window = window
 
         # Build FFT closure with manual norm fallback for backends that don't support norm=
-        norm = self.settings.norm
+        norm = None if b_power else self.settings.norm
         if norm == "forward":
             norm_factor = 1.0 / nfft
         elif norm == "ortho":
@@ -205,11 +214,19 @@ class SpectrumTransformer(BaseStatefulTransformer[SpectrumSettings, AxisArray, A
             #  by using rfft and rfftfreq.
             self.state.fftfun = _make_fft_closure(xp.fft.rfft)
             freqs = np.fft.rfftfreq(nfft, d=ax_info.gain)
+            if b_power:
+                # One-sided density: each bin but DC (and Nyquist, for even nfft) also carries its negative twin.
+                fold = np.full(len(freqs), 2.0)
+                fold[0] = 1.0
+                if nfft % 2 == 0:
+                    fold[-1] = 1.0
+                bins_shape = [1] * ax_idx + [len(freqs)] + [1] * (message.data.ndim - 1 - ax_idx)
+                scale = xp.asarray(scale / fold).reshape(bins_shape)
         else:
             self.state.fftfun = _make_fft_closure(xp.fft.fft)
             freqs = np.fft.fftfreq(nfft, d=ax_info.gain)
             if self.settings.output == SpectralOutput.POSITIVE:
-                self.state.f_sl = slice(None, nfft // 2 + 1 - (nfft % 2))
+                self.state.f_sl = slice(None, nfft // 2 + 1)
             elif self.settings.output == SpectralOutput.NEGATIVE:
                 freqs = np.fft.fftshift(freqs, axes=-1)
                 self.state.f_sl = slice(None, nfft // 2 + 1)
@@ -295,7 +312,8 @@ class SpectrumTransformer(BaseStatefulTransformer[SpectrumSettings, AxisArray, A
         new_axes[self.settings.out_axis or axis] = self.state.freq_axis
 
         if self.state.window is not None:
-            win_dat = message.data * self.state.window
+            n_win = self.state.window.shape[ax_idx]
+            win_dat = slice_along_axis(message.data, slice(None, n_win), ax_idx) * self.state.window
         else:
             win_dat = message.data
         spec = self.state.fftfun(win_dat)

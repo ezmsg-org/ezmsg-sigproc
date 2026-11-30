@@ -266,3 +266,23 @@ class TestConfigId:
             (5, 7),
             (0, 0),
         ]
+
+
+def test_aligned_output_survives_later_writes():
+    """Aligned output is a copy, not a view into the ring buffer that later writes overwrite."""
+    x = np.arange(2000.0)[:, None]
+
+    def chunk(i):
+        return AxisArray(
+            x[i : i + 30], dims=["time", "ch"], axes={"time": AxisArray.TimeAxis(fs=100.0, offset=i / 100)}
+        )
+
+    proc = AlignAlongAxisProcessor(AlignAlongAxisSettings(buffer_dur=1.0))
+    proc(chunk(0))
+    out_a, out_b = proc.push_b(chunk(0))
+    expected = out_a.data.copy()
+    for i in range(30, 2000, 30):
+        proc(chunk(i))
+        proc.push_b(chunk(i))
+    np.testing.assert_array_equal(out_a.data, expected)
+    np.testing.assert_array_equal(out_b.data, expected)

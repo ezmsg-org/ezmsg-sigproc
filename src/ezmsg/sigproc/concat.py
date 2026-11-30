@@ -542,6 +542,7 @@ class ConcatState:
     memo_b: _FingerprintMemo = field(default_factory=_FingerprintMemo)
     segments: SegmentJoin = field(default_factory=SegmentJoin)
     configs: ConfigJoin = field(default_factory=ConfigJoin)
+    config_own: tuple = ()
     held_a: AxisArray | None = None
     last_a: AxisArray | None = None
     last_b: AxisArray | None = None
@@ -552,6 +553,12 @@ class ConcatProcessor:
 
     Uses FIFO queue pairing (like :class:`~ezmsg.sigproc.math.add.AddProcessor`).
     No time-alignment or buffering — inputs are assumed pre-synchronized.
+
+    ``attrs`` equal on both inputs are passed through. Scalar attrs that differ
+    (or are present on one side only) become per-element fields on the concat
+    axis. An equal array attr with one entry per concat-axis element raises,
+    since it cannot be told apart from a whole-message value: put per-element
+    metadata on the axis (a ``CoordinateAxis`` field), not in ``attrs``.
     """
 
     def __init__(self, settings: ConcatSettings):
@@ -631,9 +638,6 @@ class ConcatProcessor:
         # not, hence the membership check.
         stream_dim = a.stream_dim if a.stream_dim in a.dims else None
         self._state.segments.update(a=a.segment, b=b.segment)
-        # The merged concat axis also depends on attrs promoted into it, which no input id covers.
-        merged = self._state.merged_concat_axis
-        own = (concat_dim, self.settings.new_key, None if merged is None else merged.fingerprint)
         return AxisArray(
             data,
             dims=list(a.dims),
@@ -642,7 +646,7 @@ class ConcatProcessor:
             attrs=attrs,
             stream_dim=stream_dim,
             segment=self._state.segments.segment,
-            config_id=self._state.configs.update(a.config_id, b.config_id, own=own),
+            config_id=self._state.configs.update(a.config_id, b.config_id, own=self._state.config_own),
         )
 
     def _fingerprint(self, msg: AxisArray, memo: _FingerprintMemo | None = None) -> tuple:
@@ -730,15 +734,17 @@ class ConcatProcessor:
         # or partially-present keys are promoted to per-element fields on the
         # concat axis.
         equal_attrs, promote_a, promote_b = _classify_attrs(a.attrs, b.attrs)
+        n_a = a.data.shape[a.dims.index(concat_dim)] if concat_dim in a.dims else 1
+        n_b = b.data.shape[b.dims.index(concat_dim)] if concat_dim in b.dims else 1
+        for k, v in equal_attrs.items():
+            # An array with one entry per concat-axis element would be left with n_a entries on n_a + n_b elements.
+            if concat_dim in a.dims and isinstance(v, np.ndarray) and v.ndim > 0 and v.shape[0] == n_a:
+                raise ValueError(
+                    f"attrs[{k!r}] has one entry per {concat_dim!r} element on both inputs, so Concat cannot "
+                    f"tell whether it describes each element or the whole message. Put per-element values "
+                    f"on the {concat_dim!r} axis (a CoordinateAxis field) instead of in attrs."
+                )
         if promote_a or promote_b:
-            if concat_dim in a.dims:
-                n_a = a.data.shape[a.dims.index(concat_dim)]
-            else:
-                n_a = 1
-            if concat_dim in b.dims:
-                n_b = b.data.shape[b.dims.index(concat_dim)]
-            else:
-                n_b = 1
             ref_axis = ax_a if ax_a is not None else ax_b
             self._state.merged_concat_axis = _apply_promoted_attrs(
                 self._state.merged_concat_axis,
@@ -751,8 +757,11 @@ class ConcatProcessor:
             )
         self._state.merged_attrs = equal_attrs
 
-        if self._state.merged_concat_axis is not None:
-            with_fingerprint(self._state.merged_concat_axis)
+        merged = self._state.merged_concat_axis
+        if merged is not None:
+            with_fingerprint(merged)
+        # The merged concat axis also depends on attrs promoted into it, which no input id covers.
+        self._state.config_own = (concat_dim, self.settings.new_key, None if merged is None else merged.fingerprint)
 
         self._state.cached_axes = _build_cached_axes(
             a,
