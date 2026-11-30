@@ -99,16 +99,8 @@ def test_resample_system_reference_driven():
 
 
 def test_resample_system_prescribed_rate():
-    """Prescribed-rate mode publishes on signal pushes alone (no reference input).
-
-    Note: this does NOT assert the ``max_chunk_delay`` wall-clock extrapolation
-    past the end of input. That path is currently unreachable at the processor
-    level regardless of how the unit polls or wakes: after a drain the source
-    buffer retains only ~2 samples, and ``ResampleProcessor.__next__`` returns
-    early on ``src.available() < 3`` before evaluating ``b_project``. The
-    unit's timed wake preserves the intended trigger; if the processor guard is
-    reworked, extend this test to assert output beyond the input end.
-    """
+    """Prescribed-rate mode publishes on signal pushes alone (no reference input),
+    and once input stops, the timed wake extrapolates past its end (#179)."""
     n_msgs, chunk, fs = 5, 30, 100.0
     max_chunk_delay = 0.2
     messages = _run_graph(
@@ -126,3 +118,5 @@ def test_resample_system_prescribed_rate():
     t = cat.axes["time"].value(np.arange(cat.data.shape[0]))
     assert np.all(np.diff(t) > 0), "Output time axis is not monotonic."
     assert np.max(np.abs(cat.data[:, 0] - t)) < 1e-6
+    last_input_t = (n_msgs * chunk - 1) / fs
+    assert t[-1] > last_input_t, "No extrapolation past the end of input after max_chunk_delay."

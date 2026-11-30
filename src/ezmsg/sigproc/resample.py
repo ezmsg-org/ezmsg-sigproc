@@ -347,9 +347,19 @@ class ResampleProcessor(BaseStatefulProcessor[ResampleSettings, AxisArray, AxisA
         src = self.state.src_buffer
         ref = self.state.ref_axis_buffer
 
+        # If we do not rely on an external reference, and we have not received new data in a while,
+        #  then extrapolate our reference vector out beyond the delay limit.
+        max_chunk_delay = _as_limit(self.settings.max_chunk_delay)
+        b_project = (
+            self.settings.resample_rate is not None
+            and max_chunk_delay is not None
+            and time.monotonic() > (self.state.last_write_time + max_chunk_delay)
+        )
+
         # If we have no reference or the source is insufficient for interpolation
-        #  then return the empty template
-        if ref.is_empty() or src.available() < 3:
+        #  then return the empty template. Linear extrapolation needs only 2 points,
+        #  and the buffer keeps just ~2 after each output, so projecting must not demand 3.
+        if ref.is_empty() or src.available() < (2 if b_project else 3):
             src_axarr = src.peek(0)
             return replace(
                 src_axarr,
@@ -369,14 +379,6 @@ class ResampleProcessor(BaseStatefulProcessor[ResampleSettings, AxisArray, AxisA
         else:
             ref_xvec = ref_ax.value(np.arange(ref.available()))
 
-        # If we do not rely on an external reference, and we have not received new data in a while,
-        #  then extrapolate our reference vector out beyond the delay limit.
-        max_chunk_delay = _as_limit(self.settings.max_chunk_delay)
-        b_project = (
-            self.settings.resample_rate is not None
-            and max_chunk_delay is not None
-            and time.monotonic() > (self.state.last_write_time + max_chunk_delay)
-        )
         if b_project:
             n_append = math.ceil(max_chunk_delay / ref_ax.gain)
             xvec_append = ref_xvec[-1] + np.arange(1, n_append + 1) * ref_ax.gain
