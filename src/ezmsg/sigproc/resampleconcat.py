@@ -48,13 +48,11 @@ class ResampleConcatSettings(ez.Settings):
     buffer_duration: float = 2.0
     fill_value: str | float = "extrapolate"
     """See :attr:`ezmsg.sigproc.resample.ResampleSettings.fill_value`."""
-    max_signal_lag: float | None = None
-    """What to do when the signal stream goes silent: ``None`` waits for it (no output), a
-    lag in seconds emits the reference with the signal side filled per :attr:`fill_value`
-    (``"last"`` holds, ``float("nan")`` marks missing). See
-    :attr:`ezmsg.sigproc.resample.ResampleSettings.max_signal_lag`."""
     max_chunk_delay: float | None = None
-    """See :attr:`ezmsg.sigproc.resample.ResampleSettings.max_chunk_delay`."""
+    """What to do when the signal stream goes silent: ``None`` waits for it (no output); a
+    duration in seconds lets the reference run that far ahead, then emits it with the signal
+    side filled per :attr:`fill_value` (``"last"`` holds, ``float("nan")`` marks missing).
+    See :attr:`ezmsg.sigproc.resample.ResampleSettings.max_chunk_delay`."""
     buffer_update_strategy: UpdateStrategy = "immediate"
     reference_reset_after_chunks: int | None = 3
     """See :attr:`ezmsg.sigproc.resample.ResampleSettings.reference_reset_after_chunks`."""
@@ -87,7 +85,6 @@ class ResampleConcatProcessor:
                 resample_rate=None,  # reference-driven; required for output_reference
                 buffer_duration=settings.buffer_duration,
                 fill_value=settings.fill_value,
-                max_signal_lag=settings.max_signal_lag,
                 max_chunk_delay=settings.max_chunk_delay,
                 buffer_update_strategy=settings.buffer_update_strategy,
                 output_reference=True,
@@ -164,9 +161,9 @@ class ResampleConcat(ez.Unit):
 
         Event-driven draining after each push is lossless here: the composed
         resampler is always reference-driven (``resample_rate=None``), and in
-        that mode output readiness only ever changes on new input -- the
-        wall-clock ``max_chunk_delay`` extrapolation applies to prescribed-rate
-        mode only. A single ``next()`` consumes all currently-eligible
+        that mode output readiness only ever changes on new input -- there
+        ``max_chunk_delay`` is measured on the reference clock, not the wall
+        clock. A single ``next()`` consumes all currently-eligible
         reference values, so this loop runs at most twice.
         """
         while True:

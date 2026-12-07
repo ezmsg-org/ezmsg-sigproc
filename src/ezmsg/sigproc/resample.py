@@ -52,9 +52,19 @@ class ResampleSettings(ez.Settings):
 
     max_chunk_delay: float | None = None
     """
-    Maximum delay between outputs in seconds. If the delay exceeds this value, the
-    transformer will extrapolate. ``None`` (the default) means no limit: the transformer
-    never extrapolates on wall-clock alone. A non-finite value is treated as ``None``.
+    How long to wait for a silent signal before filling past its end per :attr:`fill_value`.
+    ``None`` (the default) waits indefinitely. A non-finite value is treated as ``None``.
+
+    * Prescribed-rate mode (``resample_rate`` set): measured on the wall clock. After this
+      long without input, the output is extended once by this duration past the input's end.
+    * Reference-driven mode (``resample_rate=None``): measured on the reference's clock.
+      Reference samples more than this far behind the newest reference value are emitted
+      even if the signal has not reached them, so the output keeps flowing while the
+      reference does. Without a limit, a silent signal stalls the output, and when it
+      returns the missed stretch is emitted at once, interpolated across the gap.
+
+    Filled samples are never revisited: when the signal returns, output resumes after them.
+    ``fill_value="last"`` holds the signal's last sample; ``float("nan")`` marks it missing.
     """
 
     fill_value: str | float = "extrapolate"
@@ -64,19 +74,6 @@ class ResampleSettings(ez.Settings):
     If 'last', the transformer will use the last sample.
     A number (e.g. ``float("nan")``) fills with that value.
     See scipy.interpolate.interp1d for more options.
-    """
-
-    max_signal_lag: float | None = None
-    """
-    Reference-driven mode only: how far (in axis units, usually seconds) the reference
-    may run ahead of the signal before the transformer stops waiting for it.
-
-    ``None`` (the default) waits indefinitely: while the signal is silent nothing is
-    emitted, and when it returns the reference samples it missed are emitted at once,
-    interpolated across the gap. With a limit, reference samples older than the newest
-    reference value minus this lag are emitted anyway, filled per :attr:`fill_value`
-    (``"last"`` holds the signal's last sample, ``float("nan")`` marks it missing), and
-    are not revisited when the signal returns. A non-finite value is treated as ``None``.
     """
 
     buffer_duration: float = 2.0
@@ -198,9 +195,7 @@ class ResampleState:
 class ResampleProcessor(BaseStatefulProcessor[ResampleSettings, AxisArray, AxisArray, ResampleState]):
     # Both fields are read per-chunk inside `__next__` / `_process` only;
     # `resample_rate` / `buffer_duration` / `axis` all size cached buffers.
-    NONRESET_SETTINGS_FIELDS = frozenset(
-        {"max_chunk_delay", "fill_value", "reference_reset_after_chunks", "max_signal_lag"}
-    )
+    NONRESET_SETTINGS_FIELDS = frozenset({"max_chunk_delay", "fill_value", "reference_reset_after_chunks"})
 
     def _seed_axis(self, message: AxisArray) -> str:
         """Resolve the stream dimension, seeding it if the reference stream got here first.
@@ -372,7 +367,8 @@ class ResampleProcessor(BaseStatefulProcessor[ResampleSettings, AxisArray, AxisA
             and time.monotonic() > (self.state.last_write_time + max_chunk_delay)
         )
 
-        max_signal_lag = _as_limit(self.settings.max_signal_lag) if self.settings.resample_rate is None else None
+        # Reference-driven: how far the reference may run ahead of a silent signal.
+        max_signal_lag = max_chunk_delay if self.settings.resample_rate is None else None
 
         # If we have no reference or the source is insufficient for interpolation
         #  then return the empty template. Linear extrapolation needs only 2 points,
