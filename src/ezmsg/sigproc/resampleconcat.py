@@ -46,7 +46,13 @@ class ResampleConcatSettings(ez.Settings):
 
     # --- Resample passthrough ---
     buffer_duration: float = 2.0
-    fill_value: str = "extrapolate"
+    fill_value: str | float = "extrapolate"
+    """See :attr:`ezmsg.sigproc.resample.ResampleSettings.fill_value`."""
+    max_signal_lag: float | None = None
+    """What to do when the signal stream goes silent: ``None`` waits for it (no output), a
+    lag in seconds emits the reference with the signal side filled per :attr:`fill_value`
+    (``"last"`` holds, ``float("nan")`` marks missing). See
+    :attr:`ezmsg.sigproc.resample.ResampleSettings.max_signal_lag`."""
     max_chunk_delay: float | None = None
     """See :attr:`ezmsg.sigproc.resample.ResampleSettings.max_chunk_delay`."""
     buffer_update_strategy: UpdateStrategy = "immediate"
@@ -81,6 +87,7 @@ class ResampleConcatProcessor:
                 resample_rate=None,  # reference-driven; required for output_reference
                 buffer_duration=settings.buffer_duration,
                 fill_value=settings.fill_value,
+                max_signal_lag=settings.max_signal_lag,
                 max_chunk_delay=settings.max_chunk_delay,
                 buffer_update_strategy=settings.buffer_update_strategy,
                 output_reference=True,

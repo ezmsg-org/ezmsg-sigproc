@@ -80,3 +80,43 @@ def test_resampleconcat_recovers_from_reference_reset():
             if i >= 14 and r is not None and r.data.shape[0] > 0:
                 post_reset += r.data.shape[0]
     assert post_reset > 0, "Composite did not recover after the reference clock reset."
+
+
+@pytest.mark.parametrize(
+    "max_signal_lag, fill_value",
+    [(None, "extrapolate"), (0.2, "last"), (0.2, float("nan"))],
+    ids=["wait", "hold", "nan"],
+)
+def test_resampleconcat_signal_outage(max_signal_lag, fill_value):
+    """The signal goes silent for 3 s while the reference keeps streaming."""
+    fs, chunk = 100.0, 10
+    proc = ResampleConcatProcessor(
+        ResampleConcatSettings(buffer_duration=8.0, max_signal_lag=max_signal_lag, fill_value=fill_value)
+    )
+    per_push, outs = [], []
+    for i in range(100):
+        proc.push_reference(_mk(fs, i * chunk / fs, chunk, 1, "a", encode_time=True))
+        if not 30 <= i < 60:
+            proc.push_signal(_mk(fs, i * chunk / fs + 0.001, chunk, 1, "b", encode_time=True))
+        r = next(proc)
+        n = 0 if r is None else r.data.shape[0]
+        per_push.append(n)
+        if n:
+            outs.append(r)
+    cat = AxisArray.concatenate(*outs, dim="time")
+    t = cat.axes["time"].value(np.arange(cat.data.shape[0]))
+    assert np.all(np.diff(t) > 0), "output must stay monotonic across the outage"
+    gap = (t > 3.1) & (t < 5.8)
+    if max_signal_lag is None:
+        # Waits: nothing during the outage, then the missed stretch at once.
+        assert sum(per_push[33:60]) == 0
+        assert max(per_push[60:]) > 250
+    else:
+        # Keeps up within the lag budget; on return only the held-back budget is released.
+        assert min(per_push[33:60]) > 0 and max(per_push) <= chunk + round(max_signal_lag * fs) + 1
+        if fill_value == "last":
+            assert np.allclose(cat.data[gap, 1], cat.data[gap, 1][0])  # held at the last sample
+        else:
+            assert np.all(np.isnan(cat.data[gap, 1]))
+    # The reference side is always real data.
+    assert np.allclose(cat.data[:, 0], t)
