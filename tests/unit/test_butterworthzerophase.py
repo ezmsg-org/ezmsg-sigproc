@@ -577,6 +577,31 @@ def test_offset_accumulates_correctly():
     assert total_output_samples == expected_output
 
 
+def test_output_offset_follows_input_across_a_drop():
+    """A drop inside a segment moves the output offset with the input, not by a sample count."""
+    fs, chunk, drop = 1000.0, 20, 7
+    transformer = ButterworthZeroPhaseTransformer(ButterworthZeroPhaseSettings(axis="time", order=2, cutoff=100.0))
+    rng = np.random.default_rng(0)
+    t_next, outputs = 0.0, []
+    for i in range(30):
+        if i == 15:
+            t_next += drop / fs  # samples lost upstream; same segment
+        msg = AxisArray(
+            data=rng.standard_normal((chunk, 2)),
+            dims=["time", "ch"],
+            axes={"time": AxisArray.TimeAxis(fs=fs, offset=t_next)},
+            key="test",
+        )
+        t_next += chunk / fs
+        out = transformer(msg)
+        if out.data.shape[0]:
+            outputs.append((i, out.axes["time"].offset, out.data.shape[0]))
+    # The last output ends where the last input's held tail begins.
+    i, offset, n = outputs[-1]
+    pad = transformer._procs["backward"]._pad_length
+    assert offset + n / fs == pytest.approx(t_next - pad / fs)
+
+
 @pytest.mark.parametrize("coef_type", ["ba", "sos"])
 def test_filter_actually_filters(coef_type):
     """Verify the filter actually attenuates out-of-band frequencies."""
