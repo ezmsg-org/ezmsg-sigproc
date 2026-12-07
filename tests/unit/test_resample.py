@@ -310,11 +310,12 @@ def test_max_chunk_delay_extrapolates_once_input_stops(fill_value):
     for i in range(5):
         proc(chunk(i * 0.3))
         next(proc)
-    time.sleep(0.06)
+    # Well past the 50 ms delay: Windows' monotonic clock ticks every ~16 ms, so a 60 ms sleep can read as under 50.
+    time.sleep(0.2)
     out = next(proc)
     assert out.data.shape[0] > 0
     assert out.axes["time"].value(0) > 1.49  # past the last input sample
     if fill_value == "last":
         np.testing.assert_allclose(out.data, 1.49)
-    time.sleep(0.06)
+    time.sleep(0.2)
     assert next(proc).data.shape[0] == 0  # a second timeout adds nothing

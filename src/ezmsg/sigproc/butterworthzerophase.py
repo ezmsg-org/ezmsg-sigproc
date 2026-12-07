@@ -337,7 +337,10 @@ class ButterworthBackwardFilterTransformer(FilterByDesignTransformer[Butterworth
             combined_offset = message.axes[axis].offset
         else:
             combined = xp.concatenate([self._tail, message.data], axis=ax_idx)
-            combined_offset = self._tail_offset
+            # Anchor on the message, not on a count carried from the segment's first one: a
+            # source joins a drop shorter than its gap tolerance onto the segment, and only
+            # the message's own offset says where its samples are.
+            combined_offset = message.axes[axis].offset - self._tail.shape[ax_idx] * message.axes[axis].gain
 
         n_available = combined.shape[ax_idx]
         n_output = n_available - self._pad_length
