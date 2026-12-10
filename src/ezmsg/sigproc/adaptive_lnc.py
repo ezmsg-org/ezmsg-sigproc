@@ -118,7 +118,10 @@ class CancelMethod(str, enum.Enum):
     """Estimate the common-mode line (pooled global phase + per-channel
     amplitude) once per window and subtract *only* it, preserving signal that
     is independent across channels at the line frequency. Assumes a 1-D channel
-    axis."""
+    axis. Because the subtracted estimate is causal and delayed by one window,
+    short ``adapt_time_constant`` values add slight estimation noise in the
+    sidebands adjacent to each harmonic when the line is weak or absent; a
+    slower time constant (e.g. 0.5--1.0 s) keeps this minimal."""
 
     PASSTHROUGH = "passthrough"
     """Emit the input unchanged -- no cancellation and no frequency tracking."""
@@ -741,20 +744,24 @@ class AdaptiveLNC(
 
 
 def design_lnc_sos(omega: float, mu: float, num_harmonics: int = 1) -> npt.NDArray:
-    """SOS notch cascade equivalent to the quadrature-LMS line canceller.
+    """Unity-passband SOS notch cascade equivalent to the quadrature-LMS canceller.
 
     A fixed-frequency quadrature-LMS canceller (unit references, step ``mu``,
     ``control=1``) is *exactly* a linear time-invariant 2nd-order notch (Glover
-    1977 / Widrow). For the fundamental its input->output (``y = x - nr``)
-    transfer function is::
+    1977 / Widrow) whose unnormalized a-priori transfer function has passband
+    gain ``2 / (2 - mu)`` per section. Multiplying each section's numerator by
+    ``g = 1 - mu / 2`` (``(2 - mu) / 2``) restores exact unity gain across the
+    passband (DC, Nyquist, and away from the notch) without altering the notch
+    null, pole radius, settling time, or relative -3 dB bandwidth::
 
-        H(z) = (z^2 - 2cos(w)z + 1) / (z^2 - (2 - mu)cos(w)z + (1 - mu))
+        H(z) = (1 - mu/2) * (z^2 - 2cos(w)z + 1) / (z^2 - (2 - mu)cos(w)z + (1 - mu))
 
     i.e. zeros exactly on the unit circle at ``e^{+/-j w}`` (a perfect notch)
     and poles at radius ``sqrt(1 - mu)``. Harmonic ``k`` is the same notch at
-    ``k * omega``; the cascade of the per-harmonic sections approximates the
-    parallel multi-reference LMS to a small fraction of a dB (exact for a
-    single harmonic). Verified against the per-sample LMS to ~1e-12 (float64).
+    ``k * omega``; for a single harmonic the output equals ``(1 - mu/2)`` times
+    the per-sample a-priori LMS to ~1e-12 (float64), and the cascade of
+    per-harmonic sections matches the parallel multi-reference LMS rejection to
+    a small fraction of a dB.
 
     This is the building block for an Array-API / GPU (MLX ``sosfilt``)
     implementation that replaces the per-sample Python recursion.
@@ -776,8 +783,9 @@ def design_lnc_sos(omega: float, mu: float, num_harmonics: int = 1) -> npt.NDArr
         ``sosfilt_mlx_metal``) carrying ``zi`` across chunks.
     """
     n_harm = max(1, int(num_harmonics))
+    g = 1.0 - 0.5 * mu
     sos = np.empty((n_harm, 6), dtype=np.float64)
     for i in range(n_harm):
         c = np.cos((i + 1) * omega)
-        sos[i] = (1.0, -2.0 * c, 1.0, 1.0, -(2.0 - mu) * c, 1.0 - mu)
+        sos[i] = (g, -2.0 * g * c, g, 1.0, -(2.0 - mu) * c, 1.0 - mu)
     return sos

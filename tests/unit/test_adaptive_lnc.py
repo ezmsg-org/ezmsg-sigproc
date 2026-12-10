@@ -187,7 +187,9 @@ def test_streaming_matches_reference(chunk_sizes):
     mixture = _synthetic_mixture(n, n_ch=4)
     adapt_rate = 1e-3  # raw LMS step for the reference
 
-    expected = _reference_lnc_multichannel(mixture, adapt_rate, control=1.0)
+    # design_lnc_sos normalizes each section's passband gain by (1 - mu/2)
+    # relative to the unnormalized a-priori LMS recursion.
+    expected = (1.0 - 0.5 * adapt_rate) * _reference_lnc_multichannel(mixture, adapt_rate, control=1.0)
 
     # Transformer takes a time constant; mu = 2 / (tau * fs), so tau here
     # reproduces the reference's mu exactly. Tracking frozen.
@@ -370,6 +372,45 @@ def test_num_harmonics_cancels_harmonic_content():
     # Only the harmonic-aware filter kills the 3rd harmonic.
     assert red(fund, 180) > -3.0  # essentially untouched
     assert red(harm, 180) < -20.0  # strongly suppressed
+
+
+@pytest.mark.parametrize("freq_time_constant", [None, 0.5], ids=["frozen", "tracking"])
+def test_notch_passband_gain_is_unity_at_lfp_rate(freq_time_constant):
+    """Regression test for #299: multi-harmonic NOTCH at LFP sample rates has unity passband gain."""
+    fs_lfp = 1000.0
+    rng = np.random.default_rng(0)
+    x = rng.standard_normal((120_000, 16))
+    f = np.fft.rfftfreq(60_000, 1.0 / fs_lfp)
+
+    def band_power(z: np.ndarray, lo: float, hi: float) -> float:
+        band = (f > lo) & (f < hi)
+        return float((np.abs(np.fft.rfft(z[-60_000:], axis=0)) ** 2)[band].mean())
+
+    proc = adaptive_lnc(
+        line_freq=60.0,
+        num_harmonics=6,
+        adapt_time_constant=0.1,
+        freq_time_constant=freq_time_constant,
+        cancel_method="notch",
+    )
+    y = np.concatenate(
+        [
+            np.asarray(
+                proc(
+                    AxisArray(
+                        x[i : i + 1000],
+                        dims=["time", "ch"],
+                        axes={"time": AxisArray.TimeAxis(fs=fs_lfp, offset=i / fs_lfp)},
+                        key="test_lnc",
+                    )
+                ).data
+            )
+            for i in range(0, len(x), 1000)
+        ],
+        axis=0,
+    )
+    assert band_power(y, 5.0, 25.0) / band_power(x, 5.0, 25.0) == pytest.approx(1.0, abs=0.01)
+    assert band_power(y, 400.0, 490.0) / band_power(x, 400.0, 490.0) == pytest.approx(1.0, abs=0.01)
 
 
 # --------------------------------------------------------------------------- #
