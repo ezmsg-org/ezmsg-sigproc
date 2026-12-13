@@ -241,17 +241,17 @@ class ButterworthBackwardFilterTransformer(FilterByDesignTransformer[Butterworth
         if self.settings.coef_type == "ba":
             b, a = self._coefs_cache
             zi_base = scipy.signal.lfilter_zi(b, a)
-            dc_gain = np.sum(b) / np.sum(a)
         else:  # sos
             zi_base = scipy.signal.sosfilt_zi(self._coefs_cache)
-            sos = np.asarray(self._coefs_cache)
-            dc_gain = np.prod(sos[:, :3].sum(axis=1) / sos[:, 3:].sum(axis=1))
-        if abs(dc_gain) < 1e-6:
+        specs = self.settings.filter_specs()
+        if specs is not None and specs[0] in ("highpass", "bandpass"):
             # The backward stage filters forward-filtered data. Behind a DC-blocking
             # filter that has no DC level, so the edge sample is a point on the
             # waveform (e.g. mid-spike), not a level to start from: edge-scaling it
             # starts a transient that outlasts a capped pad and leaks into emitted
-            # samples. A zero start is the better estimate there.
+            # samples. A zero start is the better estimate there. Decided from the
+            # design, not the coefficients: ``ba`` DC gain is unreliable at high
+            # order or low cutoff.
             zi_base = np.zeros_like(zi_base)
 
         n_tail = data.ndim - ax_idx - 1

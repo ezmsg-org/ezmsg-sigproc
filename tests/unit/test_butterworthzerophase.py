@@ -1165,3 +1165,27 @@ def test_capped_pad_spike_at_chunk_end_does_not_leak(coef_type):
     # Compare away from the stream's own start-up, between spikes.
     err = np.abs(y[150:] - ref[150 : len(y)]).max()
     assert err < 0.1 * np.abs(ref).max(), err
+
+
+@pytest.mark.parametrize("coef_type", ["ba", "sos"])
+@pytest.mark.parametrize(
+    "cuton, cutoff, order, zero_start",
+    [
+        (250.0, None, 8, True),  # ba DC gain here is ~2e-6, not 0
+        (0.1, None, 4, True),  # ba DC gain here is ~1: ill-conditioned design
+        (250.0, 5000.0, 4, True),
+        (None, 5000.0, 4, False),
+        (6000.0, 5000.0, 4, False),  # band-stop passes DC
+    ],
+)
+def test_backward_start_follows_the_band_type(coef_type, cuton, cutoff, order, zero_start):
+    """The backward stage starts from zero exactly when the design blocks DC."""
+    xformer = ButterworthZeroPhaseTransformer(
+        ButterworthZeroPhaseSettings(
+            axis="time", coef_type=coef_type, order=order, cuton=cuton, cutoff=cutoff, wn_hz=True
+        )
+    )
+    xformer(_make_message(np.ones((2000, 2)), ["time", "ch"], 30000.0))
+    zi = xformer._procs["backward"]._zi_tiled
+    assert zi is not None
+    assert (not np.any(zi)) == zero_start
