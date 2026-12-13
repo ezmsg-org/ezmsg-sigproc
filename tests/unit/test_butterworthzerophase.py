@@ -1133,3 +1133,59 @@ def test_unchanged_or_chunk_size_settings_leave_backward_stage_alone():
     assert not backward.state.needs_redesign
     backward(make_msg(n_time=0, fs=1000.0))
     assert backward._tail is tail and backward._coefs_cache is coefs
+
+
+@pytest.mark.parametrize("coef_type", ["ba", "sos"])
+def test_capped_pad_spike_at_chunk_end_does_not_leak(coef_type):
+    """With a capped pad, a spike that straddles a chunk boundary must not leave a
+    start-up ramp in the samples already emitted: the backward stage of a
+    band-pass starts from zero, not from the mid-spike edge value."""
+    fs = 30000.0
+    n = 3000
+    x = np.zeros((n, 1))
+    spike = 200.0 * np.sin(np.linspace(0.0, 2.0 * np.pi, 30))[:, None] * np.hanning(30)[:, None]
+    onsets = np.arange(200, n - 200, 300)
+    for t in onsets:
+        x[t : t + 30] -= spike
+    settings = ButterworthZeroPhaseSettings(
+        axis="time", coef_type=coef_type, order=4, cuton=250.0, cutoff=5000.0, wn_hz=True, max_pad_duration=0.0012
+    )
+    ref = scipy.signal.sosfiltfilt(
+        scipy.signal.butter(4, [250.0, 5000.0], "bandpass", fs=fs, output="sos"), x, axis=0, padtype=None
+    )
+    xformer = ButterworthZeroPhaseTransformer(settings)
+    out = []
+    # Chunk ends land 20 samples into each spike (edge-scaled start: ~0.3 of the peak).
+    bounds = np.concatenate([[0], onsets + 20, [n]])
+    for a, b in zip(bounds[:-1], bounds[1:]):
+        r = xformer(_make_message(x[a:b], ["time", "ch"], fs))
+        if r.data.size:
+            out.append(r.data)
+    y = np.concatenate(out)
+    # Compare away from the stream's own start-up, between spikes.
+    err = np.abs(y[150:] - ref[150 : len(y)]).max()
+    assert err < 0.1 * np.abs(ref).max(), err
+
+
+@pytest.mark.parametrize("coef_type", ["ba", "sos"])
+@pytest.mark.parametrize(
+    "cuton, cutoff, order, zero_start",
+    [
+        (250.0, None, 8, True),  # ba DC gain here is ~2e-6, not 0
+        (0.1, None, 4, True),  # ba DC gain here is ~1: ill-conditioned design
+        (250.0, 5000.0, 4, True),
+        (None, 5000.0, 4, False),
+        (6000.0, 5000.0, 4, False),  # band-stop passes DC
+    ],
+)
+def test_backward_start_follows_the_band_type(coef_type, cuton, cutoff, order, zero_start):
+    """The backward stage starts from zero exactly when the design blocks DC."""
+    xformer = ButterworthZeroPhaseTransformer(
+        ButterworthZeroPhaseSettings(
+            axis="time", coef_type=coef_type, order=order, cuton=cuton, cutoff=cutoff, wn_hz=True
+        )
+    )
+    xformer(_make_message(np.ones((2000, 2)), ["time", "ch"], 30000.0))
+    zi = xformer._procs["backward"]._zi_tiled
+    assert zi is not None
+    assert (not np.any(zi)) == zero_start
