@@ -50,13 +50,14 @@ def test_lnc_cascade_bit_identical(cp, sosfilt_cupy, in_dtype):
     np.testing.assert_array_equal(cp.asnumpy(zf), zf_ref)
 
 
-@pytest.mark.parametrize("n_sections", [1, 2, 31, 32, 33, 64, 100])
+@pytest.mark.parametrize("n_sections", [1, 2, 3, 4, 5, 8, 9, 16, 17, 31, 32, 33, 64, 100])
 def test_section_counts_across_lane_boundaries(cp, sosfilt_cupy, n_sections):
-    """Sections are split over the 32 lanes of a warp; any count gives scipy's result."""
+    """Sections are split over a group of 1-32 lanes, several channels to a warp when they are few; any count gives
+    scipy's result. 37 channels leave the last warp partly empty for every group size."""
     rng = np.random.default_rng(n_sections)
     sos = np.tile(_lnc_sos(3), (n_sections // 3 + 1, 1))[:n_sections]
-    x = rng.standard_normal((1500, 5))
-    zi = rng.standard_normal((n_sections, 2, 5))
+    x = rng.standard_normal((1500, 37))
+    zi = rng.standard_normal((n_sections, 2, 37))
     y_ref, zf_ref = sps.sosfilt(sos, x, axis=0, zi=zi)
     y, zf = sosfilt_cupy(sos, cp.asarray(x), axis=0, zi=zi)
     np.testing.assert_array_equal(cp.asnumpy(y), y_ref)

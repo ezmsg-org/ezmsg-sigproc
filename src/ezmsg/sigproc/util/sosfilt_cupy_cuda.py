@@ -20,20 +20,26 @@ CuPy 14.2 on a Tesla T4:
   than scipy's 0.50 s; in float32 its block scan was off by up to 1.5 on an
   input of RMS 212 for poles at radius 0.9997.
 
-The kernel here runs the sections of one channel as a warp pipeline: each
-of a warp's 32 lanes owns a contiguous run of sections, with their taps and
-DF-II-T state in registers, and a sample moves one lane down the warp per
-step by a warp shuffle. Each section runs scipy's recurrence in scipy's
-order with FMA contraction disabled, so the output and the final state are
-bit-identical to scipy's float64 result. Time stays sequential per channel;
-the parallelism is over sections (32 lanes) and channels (one warp each).
+The kernel here pipelines a channel's sections over a group of lanes: each
+lane owns a contiguous run of sections, with their taps and DF-II-T state in
+registers, and a sample moves one lane down the group per step by a warp
+shuffle. The group is the smallest power of two that gives each lane at most
+one section, up to a whole warp, so short cascades pack several channels into
+a warp (a 4-section Butterworth: 8 channels per warp) instead of leaving most
+lanes idle. Each section runs scipy's recurrence in scipy's order with FMA
+contraction disabled, so the output and the final state are bit-identical to
+scipy's float64 result. Time stays sequential per channel; the parallelism is
+over sections and channels.
 
-On a T4, filtering 1 s of 10.4 kHz data through the 85-section cascade took
-43 ms for 8 channels, 61 ms for 240 and 264 ms for 1024, against scipy's
-39 ms, 1.5 s and 6.5 s on a loaded 4-core host; streamed in 174-sample
-segments at 240 channels it took 90 ms per second of data. Short cascades
-gain little (a 4-section Butterworth: 0.7-1.9x), since most lanes then
-only pass samples on.
+Measured on a T4 (scipy on a loaded 4-core host, so its times are generous):
+
+* 85-section notch cascade, 1 s at 10.4 kHz: 43 ms for 8 channels, 61 ms for
+  240, 264 ms for 1024; scipy took 39 ms, 1.5 s and 6.5 s.
+* 4-section Butterworth band-pass, one 3000-sample chunk: 3.4 ms for 32
+  channels, 2.3 ms for 1024; one channel per warp took 4.9 and 10.4 ms.
+
+The GPU pays off from tens of channels up; for a handful of channels scipy on
+the host is as fast.
 
 Layout: time may be on any ``axis``; it is moved to the front and the other
 axes are flattened into channels, which must be C-contiguous after the move
@@ -46,13 +52,15 @@ import functools
 
 import numpy as np
 
+_GROUP: int | None = None  # lanes per channel; None picks it from the section count (testing hook)
 _MAX_SECTIONS_PER_LANE = 32  # 32 lanes x 32 sections: up to 1024 sections; state and taps live in registers
 
 _SOURCE = r"""
-// One warp per channel. Lane l owns sections [l*SPL, (l+1)*SPL) and keeps their taps and DF-II-T state in
-// registers; lanes past the last section pass their input through. Samples flow down the warp one lane per
-// step: at step s lane l filters sample t = s - l, taking lane l-1's output from step s-1 by a warp shuffle.
-// Each section still runs scipy's recurrence in scipy's order, so the result is the same to the bit.
+// A warp is split into 32/GRP groups of GRP lanes, one channel per group. Lane g of a group owns sections
+// [g*SPL, (g+1)*SPL) and keeps their taps and DF-II-T state in registers; lanes past the last section pass their
+// input through. Samples flow down the group one lane per step: at step s lane g filters sample t = s - g, taking
+// lane g-1's output from step s-1 by a warp shuffle. Each section still runs scipy's recurrence in scipy's order,
+// so the result is the same to the bit.
 extern "C" __global__ void sosfilt_warp_pipeline(
     const double* __restrict__ sos,   // (N_SEC, 6), a0 == 1
     const IN_T* __restrict__ x,       // (n_t, n_ch), C-contiguous
@@ -62,14 +70,17 @@ extern "C" __global__ void sosfilt_warp_pipeline(
     const long long n_ch)
 {
     const int lane = threadIdx.x & 31;
-    const long long c = ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    if (c >= n_ch) return;  // whole warps only: blockDim is a multiple of 32
+    const int g = lane % GRP;
+    const long long warp = ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const long long c = warp * (32 / GRP) + lane / GRP;
+    if (warp * (32 / GRP) >= n_ch) return;  // whole warps only: blockDim is a multiple of 32
+    const bool valid = c < n_ch;  // a warp's last groups may have no channel; they still take part in the shuffles
 
     double b0[SPL], b1[SPL], b2[SPL], a1[SPL], a2[SPL], z0[SPL], z1[SPL];
     #pragma unroll
     for (int j = 0; j < SPL; j++) {
-        const int k = lane * SPL + j;
-        if (k < N_SEC) {
+        const int k = g * SPL + j;
+        if (k < N_SEC && valid) {
             b0[j] = sos[k * 6 + 0]; b1[j] = sos[k * 6 + 1]; b2[j] = sos[k * 6 + 2];
             a1[j] = sos[k * 6 + 4]; a2[j] = sos[k * 6 + 5];
             z0[j] = zi[(2LL * k) * n_ch + c];
@@ -78,14 +89,14 @@ extern "C" __global__ void sosfilt_warp_pipeline(
             b0[j] = 1.0; b1[j] = 0.0; b2[j] = 0.0; a1[j] = 0.0; a2[j] = 0.0; z0[j] = 0.0; z1[j] = 0.0;
         }
     }
-    const int n_owned = max(0, min(SPL, N_SEC - lane * SPL));
+    const int n_owned = valid ? max(0, min(SPL, N_SEC - g * SPL)) : 0;
 
     double out_prev = 0.0;  // this lane's output from the previous step
-    for (long long step = 0; step < n_t + 31; step++) {
-        const double from_left = __shfl_up_sync(0xffffffffu, out_prev, 1);
-        const long long t = step - lane;
-        if (t >= 0 && t < n_t) {
-            double v = (lane == 0) ? (double)x[t * n_ch + c] : from_left;
+    for (long long step = 0; step < n_t + GRP - 1; step++) {
+        const double from_left = __shfl_up_sync(0xffffffffu, out_prev, 1, GRP);
+        const long long t = step - g;
+        if (valid && t >= 0 && t < n_t) {
+            double v = (g == 0) ? (double)x[t * n_ch + c] : from_left;
             #pragma unroll
             for (int j = 0; j < SPL; j++) {
                 if (j < n_owned) {
@@ -96,13 +107,13 @@ extern "C" __global__ void sosfilt_warp_pipeline(
                 }
             }
             out_prev = v;
-            if (lane == 31) y[t * n_ch + c] = v;
+            if (g == GRP - 1) y[t * n_ch + c] = v;
         }
     }
     #pragma unroll
     for (int j = 0; j < SPL; j++) {
-        const int k = lane * SPL + j;
-        if (k < N_SEC) {
+        const int k = g * SPL + j;
+        if (k < N_SEC && valid) {
             zi[(2LL * k) * n_ch + c] = z0[j];
             zi[(2LL * k + 1) * n_ch + c] = z1[j];
         }
@@ -113,12 +124,25 @@ extern "C" __global__ void sosfilt_warp_pipeline(
 _IN_TYPES = {np.dtype(np.float32): "float", np.dtype(np.float64): "double"}
 
 
+def _group_size(n_sections: int) -> int:
+    """Lanes per channel: the smallest power of two that gives each lane at most one section, at most a warp."""
+    grp = 1
+    while grp < min(n_sections, 32):
+        grp *= 2
+    return grp
+
+
 @functools.lru_cache(maxsize=64)
-def _kernel(n_sections: int, in_dtype: np.dtype):
+def _kernel(n_sections: int, in_dtype: np.dtype, grp: int):
     import cupy as cp
 
-    spl = -(-n_sections // 32)
-    src = _SOURCE.replace("N_SEC", str(n_sections)).replace("SPL", str(spl)).replace("IN_T", _IN_TYPES[in_dtype])
+    spl = -(-n_sections // grp)
+    src = (
+        _SOURCE.replace("N_SEC", str(n_sections))
+        .replace("SPL", str(spl))
+        .replace("IN_T", _IN_TYPES[in_dtype])
+        .replace("GRP", str(grp))
+    )
     # No FMA contraction: the same rounding as scipy's C loop, so float64 output is bit-identical.
     return cp.RawKernel(src, "sosfilt_warp_pipeline", options=("--fmad=false",))
 
@@ -166,9 +190,11 @@ def sosfilt_cupy(sos, x, axis: int = -1, zi=None):
 
     y2 = cp.empty((n_t, n_ch), dtype=cp.float64)
     if n_t and n_ch:
-        warps = 4  # channels per block
-        _kernel(n_sec, np.dtype(x2.dtype))(
-            ((n_ch + warps - 1) // warps,), (32 * warps,), (sos, x2, y2, z, np.int64(n_t), np.int64(n_ch))
+        grp = _group_size(n_sec) if _GROUP is None else _GROUP
+        n_warps = -(-n_ch // (32 // grp))
+        per_block = 4  # warps
+        _kernel(n_sec, np.dtype(x2.dtype), grp)(
+            (-(-n_warps // per_block),), (32 * per_block,), (sos, x2, y2, z, np.int64(n_t), np.int64(n_ch))
         )
     y = cp.moveaxis(y2.reshape((n_t,) + rest), 0, axis)
     if zi is None:
