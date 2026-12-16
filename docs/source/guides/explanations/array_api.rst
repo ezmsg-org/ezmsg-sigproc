@@ -55,6 +55,28 @@ Using Array API compatible transformers with CuPy for GPU acceleration:
     result = clip_transformer(abs_transformer(message))
     # result.data is still a CuPy array on GPU
 
+SOS filters on CuPy
+^^^^^^^^^^^^^^^^^^^
+
+Second-order-section IIR filters run on the GPU through a bundled CUDA kernel,
+``ezmsg.sigproc.util.sosfilt_cupy_cuda.sosfilt_cupy``. It is a drop-in for
+:func:`scipy.signal.sosfilt` (same ``zi`` layout) and computes in float64 with
+the same rounding as scipy, so its output is bit-identical to scipy's. It is
+used by :class:`~ezmsg.sigproc.filter.FilterTransformer` with
+``coef_type="sos"`` (and so by Butterworth, Chebyshev and other filters designed
+as SOS), the backward pass of
+:class:`~ezmsg.sigproc.butterworthzerophase.ButterworthZeroPhaseTransformer`, and
+:class:`~ezmsg.sigproc.adaptive_lnc.AdaptiveLNCTransformer`. Filter state stays
+on the device; float32 input comes back as float32. ``coef_type="ba"`` IIR
+filters are not supported on CuPy; design them as SOS instead.
+
+Install CuPy for CUDA 13 with the ``cupy`` extra, or install the CuPy wheel for
+your CUDA version yourself:
+
+.. code-block:: bash
+
+    pip install "ezmsg-sigproc[cupy]"
+
 Compatible Modules
 ------------------
 

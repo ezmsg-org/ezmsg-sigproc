@@ -13,7 +13,7 @@ import typing
 
 import numpy as np
 import scipy.signal
-from array_api_compat import get_namespace, is_numpy_array
+from array_api_compat import get_namespace, is_cupy_array, is_numpy_array
 from ezmsg.baseproc import BaseTransformerUnit, resolve_configured_stream_dim
 from ezmsg.baseproc.composite import CompositeProcessor
 from ezmsg.util.messages.axisarray import AxisArray, slice_along_axis
@@ -32,6 +32,7 @@ from .filter import (
     _sosfilt_mlx_metal_xp,
 )
 from .util.array import xp_asarray, xp_copy, xp_empty, xp_flip
+from .util.sosfilt_cupy_cuda import sosfilt_cupy as _sosfilt_cupy
 from .util.startup import StartupMode
 
 if _HAS_MLX_METAL:
@@ -264,7 +265,10 @@ class ButterworthBackwardFilterTransformer(FilterByDesignTransformer[Butterworth
             n_tile = (1,) + data.shape[:ax_idx] + (1,) + data.shape[ax_idx + 1 :]
 
         zi_tiled = np.tile(zi_base[zi_expand], n_tile)
-        if xp is not np:
+        if is_cupy_array(data) and self.settings.coef_type == "sos":
+            # The CUDA kernel keeps float64 state, as scipy does on numpy.
+            zi_tiled = xp_asarray(xp, zi_tiled)
+        elif xp is not np:
             zi_tiled = xp_asarray(xp, zi_tiled.astype(np.float32), dtype=data.dtype)
         self._zi_tiled = zi_tiled
 
@@ -304,6 +308,10 @@ class ButterworthBackwardFilterTransformer(FilterByDesignTransformer[Butterworth
         elif self.settings.coef_type == "ba":
             b, a = self._coefs_cache
             y_bwd_rev, _ = scipy.signal.lfilter(b, a, data_rev, axis=ax_idx, zi=backward_zi)
+        elif self.settings.coef_type == "sos" and is_cupy_array(data_rev):
+            y_bwd_rev, _ = _sosfilt_cupy(self._coefs_cache, data_rev, axis=ax_idx, zi=backward_zi)
+            if data_rev.dtype == np.float32:
+                y_bwd_rev = y_bwd_rev.astype(np.float32)  # device backends filter in the input's dtype
         else:  # sos via scipy (non-MLX, or use_mlx_metal disabled)
             y_bwd_rev, _ = scipy.signal.sosfilt(self._coefs_cache, data_rev, axis=ax_idx, zi=backward_zi)
 
