@@ -7,6 +7,7 @@ from functools import partial
 
 import ezmsg.core as ez
 import numpy as np
+import scipy.fft as sp_fft
 from array_api_compat import get_namespace
 from ezmsg.baseproc import (
     BaseStatefulTransformer,
@@ -28,6 +29,19 @@ class OptionsEnum(enum.Enum):
     @classmethod
     def options(cls):
         return list(map(lambda c: c.value, cls))
+
+    @classmethod
+    def coerce(cls, value: typing.Any):
+        if isinstance(value, cls):
+            return value
+        if isinstance(value, str):
+            try:
+                return cls(value)
+            except ValueError:
+                key = value.upper()
+                if key in cls.__members__:
+                    return cls[key]
+        raise ValueError(f"Invalid {cls.__name__}: {value!r}. Valid options: {cls.options()}")
 
 
 class WindowFunction(OptionsEnum):
@@ -68,6 +82,37 @@ class SpectralTransform(OptionsEnum):
     """Power spectral density in units**2/Hz, scaled as ``scipy.signal.periodogram(scaling="density")``."""
     REL_DB = "Log Power (Relative dB)"
     """``10 * log10`` of the :attr:`REL_POWER` density, i.e. dB re 1 unit**2/Hz."""
+    POWER = "Power Spectrum"
+    """Power spectrum in units**2, scaled as ``scipy.signal.periodogram(scaling="spectrum")``."""
+    POWER_DB = "Log Power Spectrum (dB)"
+    """``10 * log10`` of :attr:`POWER`, i.e. dB re 1 unit**2."""
+    ASD = "Amplitude Spectral Density"
+    """Square root of :attr:`REL_POWER` density, in units/sqrt(Hz)."""
+
+
+_DENSITY_TRANSFORMS = frozenset({SpectralTransform.REL_POWER, SpectralTransform.REL_DB, SpectralTransform.ASD})
+_SPECTRUM_TRANSFORMS = frozenset({SpectralTransform.POWER, SpectralTransform.POWER_DB})
+_POWER_TRANSFORMS = _DENSITY_TRANSFORMS | _SPECTRUM_TRANSFORMS
+_DB_TRANSFORMS = frozenset({SpectralTransform.REL_DB, SpectralTransform.POWER_DB})
+
+# Floor power before log10 so silent/zero channels yield finite dB instead of -inf.
+_LOG_POWER_FLOOR = float(np.finfo(np.float32).tiny)
+
+
+def _output_unit(transform: SpectralTransform, in_unit: str | None) -> str | None:
+    """Derive the output amplitude unit string for *transform* from the input unit."""
+    u = (in_unit or "").strip()
+    if transform == SpectralTransform.REL_DB:
+        return f"dB ({u}²/Hz)" if u else "dB"
+    if transform == SpectralTransform.REL_POWER:
+        return f"{u}²/Hz" if u else "1/Hz"
+    if transform == SpectralTransform.POWER_DB:
+        return f"dB ({u}²)" if u else "dB"
+    if transform == SpectralTransform.POWER:
+        return f"{u}²" if u else None
+    if transform == SpectralTransform.ASD:
+        return f"{u}/√Hz" if u else "1/√Hz"
+    return in_unit
 
 
 class SpectralOutput(OptionsEnum):
@@ -100,13 +145,13 @@ class SpectrumSettings(ez.Settings):
     out_axis: str | None = "freq"
     """The name of the new axis. Defaults to "freq". If none; don't change dim name"""
 
-    window: WindowFunction = WindowFunction.HAMMING
+    window: str | WindowFunction = WindowFunction.HAMMING
     """The :obj:`WindowFunction` to apply to the data slice prior to calculating the spectrum."""
 
-    transform: SpectralTransform = SpectralTransform.REL_DB
+    transform: str | SpectralTransform = SpectralTransform.REL_DB
     """The :obj:`SpectralTransform` to apply to the spectral magnitude."""
 
-    output: SpectralOutput = SpectralOutput.POSITIVE
+    output: str | SpectralOutput = SpectralOutput.POSITIVE
     """The :obj:`SpectralOutput` format.
 
     For real input, ``POSITIVE`` power is a one-sided density: every bin but DC (and Nyquist, for
@@ -118,7 +163,7 @@ class SpectrumSettings(ez.Settings):
     FFT normalization mode for the ``RAW_COMPLEX``, ``REAL`` and ``IMAG`` transforms. Use "backward"
       (equivalent to None) to not scale the spectrum, which is useful when the spectra will be manipulated
       and possibly inverse-transformed. See numpy.fft.fft for details.
-      Ignored by the power transforms, which are always a density in units**2/Hz.
+      Ignored by the power transforms, which are always scaled as density or power spectrum.
     """
 
     do_fftshift: bool = True
@@ -129,10 +174,20 @@ class SpectrumSettings(ez.Settings):
 
     nfft: int | None = None
     """
-    The number of points to use for the FFT. If None, the length of the input data is used.
+    The number of points to use for the FFT. If None, the length of the input data is used
+    (or ``scipy.fft.next_fast_len`` when :attr:`fast_fft` is True).
     If smaller than the input, only the first ``nfft`` samples are windowed and transformed;
     if larger, the windowed input is zero-padded.
     """
+
+    fast_fft: bool = False
+    """When ``nfft`` is ``None``, pad the FFT length up to :func:`scipy.fft.next_fast_len`
+    for the transformed axis length."""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "window", WindowFunction.coerce(self.window))
+        object.__setattr__(self, "transform", SpectralTransform.coerce(self.transform))
+        object.__setattr__(self, "output", SpectralOutput.coerce(self.output))
 
 
 @processor_state
@@ -140,6 +195,7 @@ class SpectrumState:
     f_sl: slice | None = None
     # I would prefer `slice(None)` as f_sl default but this fails because it is mutable.
     freq_axis: AxisArray.LinearAxis | None = None
+    n_out_bins: int = 0
     fftfun: typing.Callable | None = None
     fftshift: typing.Callable | None = None
     f_transform: typing.Callable | None = None
@@ -166,7 +222,13 @@ class SpectrumTransformer(BaseStatefulTransformer[SpectrumSettings, AxisArray, A
             # Nothing to size the FFT by; the next message with samples builds the state.
             self.state.targ_len = 0
             return
-        nfft = self.settings.nfft or targ_len
+        b_complex = is_complex_dtype(message.data.dtype)
+        if self.settings.nfft is not None:
+            nfft = self.settings.nfft
+        elif self.settings.fast_fft:
+            nfft = int(sp_fft.next_fast_len(targ_len, real=not b_complex))
+        else:
+            nfft = targ_len
         xp = get_namespace(message.data)
 
         # Pre-calculate windowing (always compute with numpy, then convert to backend)
@@ -174,13 +236,19 @@ class SpectrumTransformer(BaseStatefulTransformer[SpectrumSettings, AxisArray, A
         window_np = WINDOWS[self.settings.window](min(targ_len, nfft))
         shape = [1] * ax_idx + [len(window_np)] + [1] * (message.data.ndim - 1 - ax_idx)
         window = xp.asarray(window_np).reshape(shape)
-        b_power = self.settings.transform in (SpectralTransform.REL_POWER, SpectralTransform.REL_DB)
+        b_power = self.settings.transform in _POWER_TRANSFORMS
         if b_power:
-            # Density, as scipy.signal.periodogram: |FFT(x * w)|**2 / (fs * sum(w**2)), from an unnormalized FFT.
-            scale = float(xp.sum(window**2.0)) / ax_info.gain
+            if self.settings.transform in _SPECTRUM_TRANSFORMS:
+                # Power spectrum, as scipy.signal.periodogram(scaling="spectrum"): |FFT(x * w)|**2 / (sum(w)**2).
+                scale = float(xp.sum(window)) ** 2.0
+            else:
+                # Density, as scipy.signal.periodogram(scaling="density"): |FFT(x * w)|**2 / (fs * sum(w**2)).
+                scale = float(xp.sum(window**2.0)) / ax_info.gain
 
         if self.settings.window != WindowFunction.NONE:
             self.state.window = window
+        else:
+            self.state.window = None
 
         # Build FFT closure with manual norm fallback for backends that don't support norm=
         norm = None if b_power else self.settings.norm
@@ -206,7 +274,6 @@ class SpectrumTransformer(BaseStatefulTransformer[SpectrumSettings, AxisArray, A
             return fftfun
 
         # Pre-calculate frequencies and select our fft function.
-        b_complex = is_complex_dtype(message.data.dtype)
         self.state.f_sl = slice(None)
         self.state.fftshift = None
         if (not b_complex) and self.settings.output == SpectralOutput.POSITIVE:
@@ -215,7 +282,7 @@ class SpectrumTransformer(BaseStatefulTransformer[SpectrumSettings, AxisArray, A
             self.state.fftfun = _make_fft_closure(xp.fft.rfft)
             freqs = np.fft.rfftfreq(nfft, d=ax_info.gain)
             if b_power:
-                # One-sided density: each bin but DC (and Nyquist, for even nfft) also carries its negative twin.
+                # One-sided density/spectrum: each bin but DC (and Nyquist, for even nfft) carries its negative twin.
                 fold = np.full(len(freqs), 2.0)
                 fold[0] = 1.0
                 if nfft % 2 == 0:
@@ -241,6 +308,7 @@ class SpectrumTransformer(BaseStatefulTransformer[SpectrumSettings, AxisArray, A
             self.state.fftshift = partial(xp.fft.fftshift, axes=(ax_idx,))
 
         freqs = freqs.tolist()  # To please type checking
+        self.state.n_out_bins = len(freqs)
         self.state.freq_axis = AxisArray.LinearAxis(unit="Hz", gain=1.0 / (ax_info.gain * nfft), offset=freqs[0])
         self.state.new_dims = (
             message.dims[:ax_idx]
@@ -271,10 +339,14 @@ class SpectrumTransformer(BaseStatefulTransformer[SpectrumSettings, AxisArray, A
                 def f1(x):
                     return (xp.abs(x) ** 2.0) / scale
 
-                if self.settings.transform == SpectralTransform.REL_DB:
+                if self.settings.transform in _DB_TRANSFORMS:
 
                     def f_transform(x):
-                        return 10 * xp.log10(f1(x))
+                        return 10 * xp.log10(xp.maximum(f1(x), _LOG_POWER_FLOOR))
+                elif self.settings.transform == SpectralTransform.ASD:
+
+                    def f_transform(x):
+                        return xp.sqrt(f1(x))
                 else:
                     f_transform = f1
         self.state.f_transform = f_transform
@@ -311,21 +383,43 @@ class SpectrumTransformer(BaseStatefulTransformer[SpectrumSettings, AxisArray, A
         new_axes = {k: v for k, v in message.axes.items() if k not in [self.settings.out_axis, axis]}
         new_axes[self.settings.out_axis or axis] = self.state.freq_axis
 
-        if self.state.window is not None:
-            n_win = self.state.window.shape[ax_idx]
-            win_dat = slice_along_axis(message.data, slice(None, n_win), ax_idx) * self.state.window
+        if message.data.size == 0:
+            xp = get_namespace(message.data)
+            out_shape = message.data.shape[:ax_idx] + (self.state.n_out_bins,) + message.data.shape[ax_idx + 1 :]
+            out_dtype = (
+                np.result_type(message.data.dtype, np.complex64)
+                if self.settings.transform == SpectralTransform.RAW_COMPLEX
+                else message.data.dtype
+            )
+            spec = xp.zeros(out_shape, dtype=out_dtype)
         else:
-            win_dat = message.data
-        spec = self.state.fftfun(win_dat)
-        if self.state.fftshift is not None:
-            spec = self.state.fftshift(spec)
-        spec = self.state.f_transform(spec)
-        spec = slice_along_axis(spec, self.state.f_sl, ax_idx)
+            if self.state.window is not None:
+                n_win = self.state.window.shape[ax_idx]
+                win_dat = slice_along_axis(message.data, slice(None, n_win), ax_idx) * self.state.window
+            else:
+                win_dat = message.data
+            spec = self.state.fftfun(win_dat)
+            if self.state.fftshift is not None:
+                spec = self.state.fftshift(spec)
+            spec = self.state.f_transform(spec)
+            spec = slice_along_axis(spec, self.state.f_sl, ax_idx)
+
+        new_attrs = message.attrs
+        in_unit = message.attrs.get("unit") if message.attrs else None
+        out_unit = _output_unit(self.settings.transform, in_unit)
+        if out_unit != in_unit and (out_unit is not None or (message.attrs and "unit" in message.attrs)):
+            new_attrs = dict(message.attrs or {})
+            if out_unit is None:
+                new_attrs.pop("unit", None)
+            else:
+                new_attrs["unit"] = out_unit
+
         msg_out = replace(
             message,
             data=spec,
             dims=self.state.new_dims,
             axes=new_axes,
+            attrs=new_attrs,
             stream_dim=out_stream_dim,
             config_id=self.state.configs.update(message.config_id),
         )
@@ -339,12 +433,13 @@ class Spectrum(BaseTransformerUnit[SpectrumSettings, AxisArray, AxisArray, Spect
 def spectrum(
     axis: str | None = None,
     out_axis: str | None = "freq",
-    window: WindowFunction = WindowFunction.HANNING,
-    transform: SpectralTransform = SpectralTransform.REL_DB,
-    output: SpectralOutput = SpectralOutput.POSITIVE,
+    window: str | WindowFunction = WindowFunction.HANNING,
+    transform: str | SpectralTransform = SpectralTransform.REL_DB,
+    output: str | SpectralOutput = SpectralOutput.POSITIVE,
     norm: str | None = "forward",
     do_fftshift: bool = True,
     nfft: int | None = None,
+    fast_fft: bool = False,
 ) -> SpectrumTransformer:
     """
     Calculate a spectrum on a data slice.
@@ -363,5 +458,6 @@ def spectrum(
             norm=norm,
             do_fftshift=do_fftshift,
             nfft=nfft,
+            fast_fft=fast_fft,
         )
     )

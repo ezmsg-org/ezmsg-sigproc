@@ -360,12 +360,24 @@ class TestTheInventoryIsPinned:
         assert (set(CASES) | EXEMPT) - found == set()
 
 
-def _assert_carries(outs, attrs=ATTRS, segment=SEGMENT):
+# Processors that intentionally derive a new ``attrs["unit"]`` from the input
+# signal's unit (all other attrs must still propagate unchanged).
+TRANSFORMS_UNIT = {
+    "BandPowerTransformer": "dB (uV²/Hz)",
+    "SpectrogramTransformer": "dB (uV²/Hz)",
+    "SpectrumTransformer": "dB (uV²/Hz)",
+}
+
+
+def _assert_carries(outs, attrs=ATTRS, segment=SEGMENT, *, name: str = ""):
     assert outs, "the processor produced nothing to check"
+    expected_attrs = dict(attrs)
+    if name in TRANSFORMS_UNIT and "unit" in expected_attrs:
+        expected_attrs["unit"] = TRANSFORMS_UNIT[name]
     n_nonempty = 0
     for out in outs:
         assert isinstance(out, AxisArray), type(out)
-        assert attrs.items() <= out.attrs.items(), out.attrs
+        assert expected_attrs.items() <= out.attrs.items(), out.attrs
         assert out.segment == segment
         n_nonempty += out.data.size > 0
     assert n_nonempty, "feed more data: no output had samples"
@@ -378,7 +390,7 @@ def test_metadata_propagates(name):
         warnings.simplefilter("ignore")
         proc = factory()
         outs = drive(proc, messages())
-    _assert_carries(outs)
+    _assert_carries(outs, name=name)
 
 
 @pytest.mark.parametrize("name", sorted(CASES))
@@ -391,8 +403,8 @@ def test_metadata_follows_the_current_message(name):
         proc = factory()
         outs_a = drive(proc, messages())
         outs_b = drive(proc, messages(start=N_MSGS, attrs=second, segment=SEGMENT + 1))
-    _assert_carries(outs_a)
-    _assert_carries(outs_b, second, SEGMENT + 1)
+    _assert_carries(outs_a, name=name)
+    _assert_carries(outs_b, second, SEGMENT + 1, name=name)
 
 
 # ---------------------------------------------------------------------------
