@@ -125,3 +125,89 @@ def test_spectrogram_update_settings_preserves_same_type_children():
     # Pipeline still runnable after the update.
     for msg in messages:
         _ = proc(msg)
+
+
+def test_spectrogram_fast_fft_and_string_coercion():
+    """SpectrogramSettings accepts string enum values and forwards fast_fft."""
+    import scipy.fft as sp_fft
+
+    from ezmsg.sigproc.spectrogram import SpectrogramSettings
+
+    settings = SpectrogramSettings(
+        window_dur=0.1009,  # 1009 samples @ 10 kHz (prime)
+        window_shift=0.05,
+        window="Hanning",
+        transform="power_db",
+        output="positive",
+        fast_fft=True,
+    )
+    assert settings.window == WindowFunction.HANNING
+    assert settings.transform == SpectralTransform.POWER_DB
+    assert settings.output == SpectralOutput.POSITIVE
+
+    proc = SpectrogramTransformer(settings)
+    fs = 10000.0
+    msg = AxisArray(
+        np.random.default_rng(0).standard_normal((1200, 2)).astype(np.float32),
+        dims=["time", "ch"],
+        axes={"time": AxisArray.TimeAxis(fs=fs)},
+        stream_dim="time",
+        attrs={"unit": "uV"},
+    )
+    out = proc(msg)
+    expected_nfft = sp_fft.next_fast_len(int(settings.window_dur * fs), real=True)
+    assert out.data.shape[1] == expected_nfft // 2 + 1
+    assert out.attrs["unit"] == "dB (uV²)"
+
+
+def test_spectrogram_unit_suppresses_empty_windows():
+    """Spectrogram unit suppresses zero-window intermediate chunks instead of spamming downstream."""
+    import ezmsg.core as ez
+
+    from ezmsg.sigproc.spectrogram import Spectrogram, SpectrogramSettings
+
+    received: list[AxisArray] = []
+    fs = 1000.0
+
+    class _Src(ez.Unit):
+        OUTPUT = ez.OutputStream(AxisArray)
+
+        @ez.publisher(OUTPUT)
+        async def run(self):
+            for i in range(10):
+                yield (
+                    self.OUTPUT,
+                    AxisArray(
+                        np.zeros((25, 2), dtype=np.float32),
+                        dims=["time", "ch"],
+                        axes={"time": AxisArray.TimeAxis(fs=fs, offset=i * 0.025)},
+                        stream_dim="time",
+                    ),
+                )
+            raise ez.NormalTermination
+
+    class _Sink(ez.Unit):
+        INPUT = ez.InputStream(AxisArray)
+
+        @ez.subscriber(INPUT)
+        async def on_msg(self, msg: AxisArray):
+            received.append(msg)
+
+    src = _Src()
+    spec = Spectrogram(
+        SpectrogramSettings(
+            window_dur=0.2,
+            window_shift=0.1,
+            window="hanning",
+            transform="rel_db",
+            fast_fft=True,
+        )
+    )
+    sink = _Sink()
+    ez.run(
+        components={"SRC": src, "SPEC": spec, "SINK": sink},
+        connections=((src.OUTPUT, spec.INPUT_SIGNAL), (spec.OUTPUT_SIGNAL, sink.INPUT)),
+    )
+    # 10 chunks of 25ms = 250ms total; with window_shift=100ms, only 2 chunks yield windows (no empty spam).
+    assert len(received) == 2
+    assert all(m.data.shape[0] > 0 for m in received)

@@ -456,3 +456,93 @@ def test_complex_positive_odd_nfft_keeps_top_bin():
     msg = AxisArray(x, dims=["time", "ch"], axes={"time": AxisArray.TimeAxis(fs=100.0)})
     out = SpectrumTransformer(SpectrumSettings(output=SpectralOutput.POSITIVE, nfft=25))(msg)
     assert out.data.shape[0] == 13  # 0 .. 48 Hz
+
+
+def test_fast_fft_uses_next_fast_len():
+    """fast_fft=True pads nfft to scipy.fft.next_fast_len when nfft is None."""
+    fs, n_samp = 1000.0, 1009  # prime length -> next_fast_len(1009, real=True) > 1009
+    expected_nfft = sp_fft.next_fast_len(n_samp, real=True)
+    assert expected_nfft > n_samp
+    x = np.random.default_rng(7).standard_normal((n_samp, 2))
+    msg = AxisArray(x, dims=["time", "ch"], axes={"time": AxisArray.TimeAxis(fs=fs)})
+    out = SpectrumTransformer(
+        SpectrumSettings(window=WindowFunction.HANNING, transform=SpectralTransform.REL_POWER, fast_fft=True)
+    )(msg)
+    assert out.data.shape[0] == expected_nfft // 2 + 1
+    assert out.axes["freq"].gain == pytest.approx(fs / expected_nfft)
+    _, ref = sps.periodogram(
+        x,
+        fs=fs,
+        window=np.hanning(n_samp),
+        nfft=expected_nfft,
+        detrend=False,
+        return_onesided=True,
+        scaling="density",
+        axis=0,
+    )
+    np.testing.assert_allclose(out.data, ref, rtol=1e-10)
+
+
+@pytest.mark.parametrize("nfft", [None, 64])
+def test_power_spectrum_matches_scipy_periodogram_spectrum(nfft: int | None):
+    """POWER matches scipy.signal.periodogram(scaling='spectrum'); POWER_DB is 10*log10(POWER); ASD is sqrt(PSD)."""
+    fs = 200.0
+    x = np.random.default_rng(11).standard_normal((50, 3))
+    msg = AxisArray(x, dims=["time", "ch"], axes={"time": AxisArray.TimeAxis(fs=fs)}, attrs={"unit": "uV"})
+
+    p_out = SpectrumTransformer(
+        SpectrumSettings(window=WindowFunction.HANNING, transform=SpectralTransform.POWER, nfft=nfft)
+    )(msg)
+    _, ref_spec = sps.periodogram(
+        x,
+        fs=fs,
+        window=np.hanning(50),
+        nfft=nfft,
+        detrend=False,
+        return_onesided=True,
+        scaling="spectrum",
+        axis=0,
+    )
+    np.testing.assert_allclose(p_out.data, ref_spec, rtol=1e-10)
+    assert p_out.attrs["unit"] == "uV²"
+
+    pdb_out = SpectrumTransformer(
+        SpectrumSettings(window=WindowFunction.HANNING, transform=SpectralTransform.POWER_DB, nfft=nfft)
+    )(msg)
+    np.testing.assert_allclose(pdb_out.data, 10.0 * np.log10(ref_spec), rtol=1e-10)
+    assert pdb_out.attrs["unit"] == "dB (uV²)"
+
+    asd_out = SpectrumTransformer(
+        SpectrumSettings(window=WindowFunction.HANNING, transform=SpectralTransform.ASD, nfft=nfft)
+    )(msg)
+    _, ref_psd = sps.periodogram(
+        x,
+        fs=fs,
+        window=np.hanning(50),
+        nfft=nfft,
+        detrend=False,
+        return_onesided=True,
+        scaling="density",
+        axis=0,
+    )
+    np.testing.assert_allclose(asd_out.data, np.sqrt(ref_psd), rtol=1e-10)
+    assert asd_out.attrs["unit"] == "uV/√Hz"
+
+
+def test_db_zero_input_is_finite_and_string_settings_coerce():
+    """Silent channels produce finite dB values; string enum names/values coerce cleanly."""
+    msg = AxisArray(
+        np.zeros((64, 2), dtype=np.float32),
+        dims=["time", "ch"],
+        axes={"time": AxisArray.TimeAxis(fs=250.0)},
+        attrs={"unit": "uV"},
+    )
+    proc = SpectrumTransformer(
+        SpectrumSettings(window="hanning", transform="Log Power (Relative dB)", output="positive")
+    )
+    assert proc.settings.window == WindowFunction.HANNING
+    assert proc.settings.transform == SpectralTransform.REL_DB
+    assert proc.settings.output == SpectralOutput.POSITIVE
+    out = proc(msg)
+    assert np.all(np.isfinite(out.data))
+    assert out.attrs["unit"] == "dB (uV²/Hz)"
