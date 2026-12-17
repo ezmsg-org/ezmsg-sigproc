@@ -10,7 +10,7 @@ import numpy as np
 import numpy.typing as npt
 import scipy.ndimage
 import scipy.signal
-from array_api_compat import get_namespace, is_numpy_array
+from array_api_compat import get_namespace, is_cupy_array, is_numpy_array
 from ezmsg.baseproc import (
     BaseStatefulTransformer,
     BaseTransformerUnit,
@@ -28,6 +28,7 @@ from .util import sosfilt_direct
 from .util.array import array_device, xp_asarray, xp_create
 from .util.deprecation import warn_axis_deprecated
 from .util.minphase import MinPhaseMode, is_linear_phase, kernel_delay, min_phase_kernel
+from .util.sosfilt_cupy_cuda import sosfilt_cupy as _sosfilt_cupy
 from .util.startup import (
     StartupMode,
     hold_for_startup,
@@ -476,8 +477,9 @@ class FilterState:
     fir_b: typing.Any | None = None  # reshaped taps for FFT path (broadcast shape)
     fir_b_1d: typing.Any | None = None  # 1D taps for conv path
     fir_method: str | None = None  # "conv1d", "conv", "fft", or None (scipy)
-    sos_method: str | None = None  # 'mlx_metal', 'scipy_numpy', or None (scipy)
+    sos_method: str | None = None  # 'mlx_metal', 'scipy_numpy', 'cupy_cuda', or None (scipy)
     sos_mx: typing.Any | None = None  # cached mlx.core.array of SOS coefs
+    sos_cp: typing.Any | None = None  # cached CuPy array of SOS coefs
     sos_direct: typing.Any | None = None  # DirectSosfilt with per-call setup hoisted
     sos_direct_dtype: typing.Any | None = None  # promoted dtype sos_direct was built for
     delay: float | None = None  # FIR delay in samples; None for IIR/SOS
@@ -654,7 +656,9 @@ class FilterTransformer(BaseStatefulTransformer[FilterSettings, AxisArray, AxisA
             n_tile = (1,) + n_tile
 
         zi_tiled = np.tile(zi[zi_expand], n_tile)
-        zi_tiled = zi_tiled * np.asarray(message.data[first_idx])  # edge-scale by x0
+        x0 = message.data[first_idx]
+        # CuPy refuses the implicit device->host copy that np.asarray would make.
+        zi_tiled = zi_tiled * (x0.get() if is_cupy_array(x0) else np.asarray(x0))  # edge-scale by x0
 
         self.state.fir_method = None
         self.state.fir_b = None
@@ -679,6 +683,9 @@ class FilterTransformer(BaseStatefulTransformer[FilterSettings, AxisArray, AxisA
             sos_mx = _mx.array(np.asarray(coefs[0]).astype(np.float32))
         elif self.settings.coef_type == "sos" and is_mlx_input:
             sos_method = "scipy_numpy"
+        elif self.settings.coef_type == "sos" and is_cupy_array(message.data):
+            # On-device CUDA kernel, float64 state; bit-identical to scipy's float64 result.
+            sos_method = "cupy_cuda"
 
         if not is_numpy_array(message.data) and sos_method != "scipy_numpy":
             xp = get_namespace(message.data)
@@ -688,8 +695,8 @@ class FilterTransformer(BaseStatefulTransformer[FilterSettings, AxisArray, AxisA
         if sos_method == "mlx_metal":
             self.state.sos_method = "mlx_metal"
             self.state.sos_mx = sos_mx
-        elif sos_method == "scipy_numpy":
-            self.state.sos_method = "scipy_numpy"
+        elif sos_method in ("scipy_numpy", "cupy_cuda"):
+            self.state.sos_method = sos_method
             self.state.sos_mx = None
         else:
             self.state.sos_method = None
@@ -699,6 +706,7 @@ class FilterTransformer(BaseStatefulTransformer[FilterSettings, AxisArray, AxisA
         # force a full reset still rebuilds it (see update_coefficients).
         self.state.sos_direct = None
         self.state.sos_direct_dtype = None
+        self.state.sos_cp = None
 
     def update_coefficients(
         self,
@@ -753,9 +761,10 @@ class FilterTransformer(BaseStatefulTransformer[FilterSettings, AxisArray, AxisA
             if reset_needed:
                 self.state.zi = None  # This will trigger _reset_state on the next call
 
-        # Always invalidate cached MLX SOS coefs; _reset_state or _process
+        # Always invalidate cached MLX and CuPy SOS coefs; _reset_state or _process
         # will re-cache them from the new settings.coefs on the next call.
         self.state.sos_mx = None
+        self.state.sos_cp = None
         # Likewise the converted FIR taps. A same-length swap does not reset zi,
         # so without this the filter would keep running the old taps.
         # _refresh_fir_taps rebuilds them on the next chunk.
@@ -845,6 +854,14 @@ class FilterTransformer(BaseStatefulTransformer[FilterSettings, AxisArray, AxisA
                     self.state.zi,
                     self.settings.mlx_metal_chunk_sizes,
                 )
+            elif self.state.sos_method == "cupy_cuda":
+                if self.state.sos_cp is None:
+                    _, coefs = _normalize_coefs(self.settings.coefs)
+                    self.state.sos_cp = xp_asarray(get_namespace(message.data), np.asarray(coefs[0], np.float64))
+                dat_out, self.state.zi = _sosfilt_cupy(self.state.sos_cp, message.data, axis=axis_idx, zi=self.state.zi)
+                if message.data.dtype == np.float32:
+                    # Device backends filter in the input's dtype (see _empty_output); the state stays float64.
+                    dat_out = dat_out.astype(np.float32)
             elif self.state.sos_method == "scipy_numpy":
                 data_np, zi_np = np.asarray(message.data), np.asarray(self.state.zi)
                 _, coefs = _normalize_coefs(self.settings.coefs)

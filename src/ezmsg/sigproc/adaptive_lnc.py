@@ -64,7 +64,7 @@ import ezmsg.core as ez
 import numpy as np
 import numpy.typing as npt
 import scipy.signal
-from array_api_compat import array_namespace
+from array_api_compat import array_namespace, is_cupy_array
 from ezmsg.baseproc import (
     BaseStatefulTransformer,
     BaseTransformerUnit,
@@ -76,10 +76,10 @@ from ezmsg.util.messages.util import replace
 
 from .util.deprecation import warn_axis_deprecated
 
-# Optional Apple-Silicon GPU backend. The canceller is an LTI SOS notch
-# cascade (see `design_lnc_sos`), so on MLX arrays we dispatch to the Metal
-# `sosfilt` kernel; everything else runs through scipy on the array's own
-# namespace (numpy, cupy, ...).
+# Optional GPU backends. The canceller is an LTI SOS notch cascade (see
+# `design_lnc_sos`), so on MLX arrays we dispatch to the Metal `sosfilt` kernel
+# and on CuPy arrays to the CUDA one (`util.sosfilt_cupy_cuda`, imported on
+# first use); numpy runs through scipy.
 try:  # pragma: no cover - exercised only when mlx is installed
     import mlx.core as _mx
 
@@ -104,6 +104,8 @@ def _namespace(arr: object) -> tuple[Any, bool]:
 
 def _to_numpy(arr: object) -> np.ndarray:
     """Bring a small backend array to host numpy (for the scalar FLL math)."""
+    if is_cupy_array(arr):
+        return arr.get()  # CuPy refuses the implicit device->host copy np.asarray would need
     return np.asarray(arr)
 
 
@@ -258,8 +260,8 @@ class AdaptiveLNCState:
 
     zi: npt.NDArray | None = None
     """SOS biquad filter state, carried across chunks. Backend-native layout:
-    ``(n_harm, 2, *sample_shape)`` for scipy, ``(n_harm, *sample_shape, 2)`` for
-    the MLX kernel."""
+    ``(n_harm, 2, *sample_shape)`` float64 for scipy and the CuPy kernel (on the
+    device for CuPy), ``(n_harm, *sample_shape, 2)`` for the MLX kernel."""
 
     sos: npt.NDArray | None = None
     """Cached notch coefficients, already on the working backend. Rebuilt only
@@ -337,8 +339,9 @@ class AdaptiveLNCTransformer(
         y = y_notch                                    # the line removed
 
     This replaces the former per-sample LMS recursion: it is vectorised, scales
-    with channel count, and dispatches to a GPU ``sosfilt`` (MLX/Metal) on MLX
-    arrays -- so the whole transformer is Array-API compatible.
+    with channel count, and dispatches to a GPU ``sosfilt`` on MLX arrays
+    (Metal) and CuPy arrays (CUDA) -- so the whole transformer is Array-API
+    compatible and its data stay on the device.
 
     **Frequency tracking (FLL).** Once per window (one mains period) the NCO
     frequency is nudged by the pooled rotation of the *demodulated line phasor*
@@ -397,14 +400,16 @@ class AdaptiveLNCTransformer(
         self._state.block_len = max(1, int(round(fs / self.settings.line_freq)))
         self._state.samples_in_block = 0
 
-        # SOS filter state: one biquad per harmonic. The two backends use
-        # different delay layouts, so `zi` is created per backend; the demod
-        # accumulators share their shape and go through `xp`.
+        # SOS filter state: one biquad per harmonic. MLX's kernel uses its own
+        # delay layout; scipy and the CuPy kernel share scipy's, float64, on the
+        # array's own device. The demod accumulators share their shape and go
+        # through `xp`.
         n_harm = max(1, int(self.settings.num_harmonics))
         if is_mlx:
             self._state.zi = _mx.zeros((n_harm,) + sample_shape + (2,))
         else:
-            self._state.zi = np.zeros((n_harm, 2) + sample_shape)
+            zi = np.zeros((n_harm, 2) + sample_shape)
+            self._state.zi = xp.asarray(zi) if is_cupy_array(message.data) else zi
         self._state.z_acc_real = xp.zeros(sample_shape)
         self._state.z_acc_imag = xp.zeros(sample_shape)
         self._state.z_phasor_prev = None
@@ -469,7 +474,10 @@ class AdaptiveLNCTransformer(
             zi[i, 1] = np.real(np.sum((b2 - a2 * H) * X * e, axis=0))
             X = H * X
         zi = zi.reshape((n_harm, 2) + tuple(x.shape[1:]))
-        st.zi = _mx.array(np.moveaxis(zi, 1, -1).astype(np.float32)) if is_mlx else zi
+        if is_mlx:
+            st.zi = _mx.array(np.moveaxis(zi, 1, -1).astype(np.float32))
+        else:
+            st.zi = xp.asarray(zi) if is_cupy_array(x) else zi
 
     @staticmethod
     def _cat(pieces: list, is_mlx: bool, xp: Any) -> npt.NDArray:
@@ -478,27 +486,38 @@ class AdaptiveLNCTransformer(
             return pieces[0]
         return _mx.concatenate(pieces, axis=0) if is_mlx else xp.concat(pieces, axis=0)
 
-    def _ensure_sos(self, mu: float, n_harm: int, is_mlx: bool) -> npt.NDArray:
+    def _ensure_sos(self, mu: float, n_harm: int, is_mlx: bool, on: Any) -> npt.NDArray:
         """Return the notch coefficients on the working backend, rebuilding only
         when ``(omega, mu, n_harm)`` changes -- i.e. once per FLL window, not per
-        chunk. Avoids re-running the design and (on MLX) re-transferring the
-        coefficients to the device for every segment within a window."""
+        chunk. Avoids re-running the design and (on MLX or CuPy, the backend of
+        ``on``) re-transferring the coefficients to the device for every segment
+        within a window."""
         st = self._state
         key = (st.omega, mu, n_harm)
         if st.sos is None or st.sos_key != key:
             sos = design_lnc_sos(st.omega, mu, n_harm)  # numpy float64
-            st.sos = _mx.array(sos.astype(np.float32)) if is_mlx else sos
+            if is_mlx:
+                st.sos = _mx.array(sos.astype(np.float32))
+            elif is_cupy_array(on):
+                st.sos = array_namespace(on).asarray(sos)
+            else:
+                st.sos = sos
             st.sos_key = key
         return st.sos
 
     def _sosfilt(self, sos: npt.NDArray, x_seg: npt.NDArray, is_mlx: bool) -> npt.NDArray:
         """Apply the notch cascade over one segment (time on axis 0), carrying
         ``self._state.zi`` across calls. Dispatches to the MLX Metal kernel for
-        MLX arrays, else scipy."""
+        MLX arrays, the CUDA kernel for CuPy arrays, else scipy."""
         if is_mlx:
             x_t = _mx.moveaxis(x_seg, 0, x_seg.ndim - 1)  # kernel wants time last
             y_t, self._state.zi = _sosfilt_mlx(sos, x_t, zi=self._state.zi)
             return _mx.moveaxis(y_t, y_t.ndim - 1, 0)
+        if is_cupy_array(x_seg):
+            from .util.sosfilt_cupy_cuda import sosfilt_cupy
+
+            y, self._state.zi = sosfilt_cupy(sos, x_seg, axis=0, zi=self._state.zi)
+            return y
         y, self._state.zi = scipy.signal.sosfilt(sos, x_seg, axis=0, zi=self._state.zi)
         return y
 
@@ -683,7 +702,7 @@ class AdaptiveLNCTransformer(
             y_out = self._cat(pieces, is_mlx, xp)
         elif not tracking:
             # Notch, frozen NCO: constant frequency, whole chunk in one sosfilt.
-            sos = self._ensure_sos(mu, n_harm, is_mlx)
+            sos = self._ensure_sos(mu, n_harm, is_mlx, x_data)
             y_out = self._sosfilt(sos, x_data, is_mlx)
             st.phase = st.phase + st.omega * n
         else:
@@ -694,7 +713,7 @@ class AdaptiveLNCTransformer(
             while pos < n:
                 seg_len = min(st.block_len - st.samples_in_block, n - pos)
                 x_seg = x_data[pos : pos + seg_len]
-                sos = self._ensure_sos(mu, n_harm, is_mlx)
+                sos = self._ensure_sos(mu, n_harm, is_mlx, x_seg)
                 y_notch = self._sosfilt(sos, x_seg, is_mlx)
                 removed = x_seg - y_notch
                 pieces.append(y_notch)

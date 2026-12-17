@@ -518,6 +518,62 @@ def test_mlx_backend_matches_numpy():
     assert p_mx._state.omega == pytest.approx(p_np._state.omega, rel=1e-3)
 
 
+def _cupy():
+    """CuPy, or skip when it or a CUDA device is missing."""
+    cp = pytest.importorskip("cupy")
+    try:
+        if cp.cuda.runtime.getDeviceCount() < 1:
+            pytest.skip("no CUDA device")
+    except Exception:  # noqa: BLE001 - no driver
+        pytest.skip("no CUDA device")
+    return cp
+
+
+def _stream_cupy(proc: AdaptiveLNCTransformer, data: np.ndarray, chunk_sizes: list[int]) -> list:
+    """Feed ``data`` to ``proc`` as CuPy chunks; return the output messages."""
+    cp = _cupy()
+    outs, start = [], 0
+    for size in chunk_sizes:
+        msg = AxisArray(
+            data=cp.asarray(data[start : start + size]),
+            dims=["time", "ch"],
+            axes={"time": LinearAxis(offset=start / FS, gain=1.0 / FS)},
+            key="test_lnc",
+        )
+        outs.append(proc(msg))
+        start += size
+    return outs
+
+
+@pytest.mark.parametrize("freq_time_constant", [0.1, None])
+def test_cupy_backend_matches_numpy(freq_time_constant):
+    """The CuPy (CUDA) backend reproduces the numpy result and keeps the data on the device.
+
+    The notch cascade is bit-identical to scipy (see test_sosfilt_cupy_cuda) and on a T4 the whole output is too;
+    the tolerance leaves room for the FLL's demodulation sums being reduced in another order on other GPUs.
+    """
+    cp = _cupy()
+    n = int(FS * 1.0)
+    omega_true = (2.0 * np.pi * LINE_FREQ / FS) * 1.01
+    mixture = _line_signal(n, 8, omega_true, amp=200.0, seed=12).astype(np.float32)
+    mixture += (100.0 * np.sin(3 * omega_true * np.arange(n))[:, None]).astype(np.float32)
+    chunks = [200] * (n // 200)
+
+    def make():
+        return adaptive_lnc(LINE_FREQ, num_harmonics=3, adapt_time_constant=0.05, freq_time_constant=freq_time_constant)
+
+    p_np = make()
+    y_np = _stream_in_chunks(p_np, mixture, chunks)
+    p_cp = make()
+    outs = _stream_cupy(p_cp, mixture, chunks)
+    assert all(isinstance(o.data, cp.ndarray) and o.data.dtype == cp.float32 for o in outs)
+    assert isinstance(p_cp.state.zi, cp.ndarray)
+    y_cp = np.concatenate([cp.asnumpy(o.data) for o in outs], axis=0)
+
+    assert np.max(np.abs(y_cp - y_np)) / np.max(np.abs(mixture)) < 1e-6
+    assert p_cp.state.omega == pytest.approx(p_np.state.omega, rel=1e-9)
+
+
 # --------------------------------------------------------------------------- #
 # Warm start and keeping the tracked frequency across a reset                 #
 # --------------------------------------------------------------------------- #
@@ -764,6 +820,29 @@ def test_keep_frequency_on_reset_fallbacks():
     p.update_settings(replace(p.settings, max_freq_deviation=0.25))  # forces a reset
     p(_make_axisarray(x[:100]))
     assert p.state.omega == pytest.approx(2.0 * np.pi * LINE_FREQ / FS)
+
+
+@pytest.mark.parametrize("cancel_method", ["notch", "subtract"])
+def test_warm_start_cupy_matches_numpy(cancel_method):
+    """Warm start (buffered) on CuPy reproduces numpy, incl. the zero-length hold and the closed-form seed."""
+    cp = _cupy()
+    n = int(FS * 0.5)
+    w = 2.0 * np.pi * LINE_FREQ / FS
+    k = np.arange(n)
+    line = 200.0 * np.sin(w * k + 0.7) + 80.0 * np.sin(3 * w * k + 0.4)  # common-mode, as SUBTRACT assumes
+    x = (_line_signal(n, 8, w, amp=0.0, seed=39) + line[:, None]).astype(np.float32)
+    chunks = [1000] * (n // 1000)
+
+    def make():
+        return adaptive_lnc(num_harmonics=3, cancel_method=cancel_method, warm_start="buffered")
+
+    y_np = _stream_in_chunks(make(), x, chunks)
+    outs = _stream_cupy(make(), x, chunks)
+    assert all(isinstance(o.data, cp.ndarray) for o in outs)
+    assert outs[0].data.shape == (0, 8) and outs[2].data.shape == (3000, 8)
+    y_cp = np.concatenate([cp.asnumpy(o.data) for o in outs], axis=0)
+    assert np.max(np.abs(y_cp - y_np)) / np.max(np.abs(x)) < 1e-6
+    assert _line_amp(y_cp, w, 0, WARM_N) < 2.0
 
 
 @pytest.mark.parametrize("cancel_method", ["notch", "subtract"])

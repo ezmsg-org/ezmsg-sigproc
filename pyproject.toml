@@ -23,6 +23,10 @@ dependencies = [
   "sparse>=0.15.4",
 ]
 
+[project.optional-dependencies]
+# CUDA 13 wheels (NVIDIA driver >= 580). On CUDA 12, install cupy-cuda12x instead.
+cupy = ["cupy-cuda13x>=14.0"]
+
 [project.entry-points."ezmsg.components"]
 "sigproc.Abs" = "ezmsg.sigproc.math.abs:Abs"
 "sigproc.Activation" = "ezmsg.sigproc.activation:Activation"
