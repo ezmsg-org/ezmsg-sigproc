@@ -53,6 +53,7 @@ import functools
 import numpy as np
 
 _GROUP: int | None = None  # lanes per channel; None picks it from the section count (testing hook)
+_PREFETCH = 16  # input samples per load block (lane 0 of each group), double-buffered in registers
 _MAX_SECTIONS_PER_LANE = 32  # 32 lanes x 32 sections: up to 1024 sections; state and taps live in registers
 
 _SOURCE = r"""
@@ -91,12 +92,30 @@ extern "C" __global__ void sosfilt_warp_pipeline(
     }
     const int n_owned = valid ? max(0, min(SPL, N_SEC - g * SPL)) : 0;
 
+    // Lane 0 of a group reads the input PF samples at a time, the next block's loads issued before
+    // the current block is filtered, so a global load's latency (hundreds of cycles, which a few
+    // warps per SM cannot hide) is paid once per block, not once per sample. Registers only: xs
+    // is indexed by unrolled constants.
+    const long long n_steps = n_t + GRP - 1;
+    double cur[PF], nxt[PF];
+    #pragma unroll
+    for (int k = 0; k < PF; k++) cur[k] = (g == 0 && valid && k < n_t) ? (double)x[(long long)k * n_ch + c] : 0.0;
+
     double out_prev = 0.0;  // this lane's output from the previous step
-    for (long long step = 0; step < n_t + GRP - 1; step++) {
+    for (long long base = 0; base < n_steps; base += PF) {
+        #pragma unroll
+        for (int k = 0; k < PF; k++) {
+            const long long tn = base + PF + k;
+            nxt[k] = (g == 0 && valid && tn < n_t) ? (double)x[tn * n_ch + c] : 0.0;
+        }
+        #pragma unroll
+        for (int k = 0; k < PF; k++) {
+        const long long step = base + k;
+        if (step >= n_steps) break;  // the same step on every lane of the warp
         const double from_left = __shfl_up_sync(0xffffffffu, out_prev, 1, GRP);
         const long long t = step - g;
         if (valid && t >= 0 && t < n_t) {
-            double v = (g == 0) ? (double)x[t * n_ch + c] : from_left;
+            double v = (g == 0) ? cur[k] : from_left;
             #pragma unroll
             for (int j = 0; j < SPL; j++) {
                 if (j < n_owned) {
@@ -109,6 +128,9 @@ extern "C" __global__ void sosfilt_warp_pipeline(
             out_prev = v;
             if (g == GRP - 1) y[t * n_ch + c] = v;
         }
+        }
+        #pragma unroll
+        for (int k = 0; k < PF; k++) cur[k] = nxt[k];
     }
     #pragma unroll
     for (int j = 0; j < SPL; j++) {
@@ -142,6 +164,7 @@ def _kernel(n_sections: int, in_dtype: np.dtype, grp: int):
         .replace("SPL", str(spl))
         .replace("IN_T", _IN_TYPES[in_dtype])
         .replace("GRP", str(grp))
+        .replace("PF", str(_PREFETCH))
     )
     # No FMA contraction: the same rounding as scipy's C loop, so float64 output is bit-identical.
     return cp.RawKernel(src, "sosfilt_warp_pipeline", options=("--fmad=false",))
