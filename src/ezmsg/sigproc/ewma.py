@@ -8,7 +8,7 @@ import ezmsg.core as ez
 import numpy as np
 import numpy.typing as npt
 import scipy.signal as sps
-from array_api_compat import get_namespace, is_numpy_array
+from array_api_compat import get_namespace, is_cupy_array, is_numpy_array
 from ezmsg.baseproc import BaseStatefulTransformer, BaseTransformerUnit, processor_state, resolve_configured_stream_dim
 from ezmsg.util.messages.axisarray import AxisArray, slice_along_axis
 from ezmsg.util.messages.util import replace
@@ -347,6 +347,37 @@ class EWMATransformer(BaseStatefulTransformer[EWMASettings, AxisArray, AxisArray
             np.ascontiguousarray(np.moveaxis(zf, last, axis_idx)),
         )
 
+    def _lfilter_cupy(self, data, axis_idx: int, zi):
+        """The recurrence on a CuPy array, on the device: ``sosfilt_cupy`` with one first-order
+        section, ``[alpha, 0, 0, 1, alpha - 1, 0]``.
+
+        In direct form II transposed that section is the same arithmetic as ``lfilter([alpha],
+        [1, alpha - 1])``: ``y = z + alpha * x`` and ``z = -(alpha - 1) * y``, the terms that
+        multiply the zero taps adding exactly zero. With the kernel's FMA contraction off, the
+        output and state are bit-identical to the numpy path. Like scipy's ``lfilter`` with
+        these float coefficients, float32 input comes back as float64.
+
+        ``zi`` stays in ``lfilter``'s layout (one sample along the axis) between calls; the
+        section's second state slot is always zero.
+        """
+        import cupy as cp
+
+        from .util.sosfilt_cupy_cuda import sosfilt_cupy
+
+        alpha = self._state.alpha
+        sos = np.array([[alpha, 0.0, 0.0, 1.0, alpha - 1.0, 0.0]])
+        shape = list(data.shape)
+        shape[axis_idx] = 2
+        z = cp.zeros([1, *shape], dtype=cp.float64)
+        if zi is not None:
+            first = [slice(None)] * data.ndim
+            first[axis_idx] = slice(0, 1)
+            z[(0, *first)] = cp.asarray(zi, dtype=cp.float64)
+        y, zf = sosfilt_cupy(sos, data, axis=axis_idx, zi=z)
+        keep = [slice(None)] * data.ndim
+        keep[axis_idx] = slice(0, 1)
+        return y, zf[(0, *keep)]
+
     def _process(self, message: AxisArray) -> AxisArray:
         axis = resolve_configured_stream_dim(self, message, self.settings.axis)
         axis_idx = message.get_axis_idx(axis)
@@ -360,6 +391,10 @@ class EWMATransformer(BaseStatefulTransformer[EWMASettings, AxisArray, AxisArray
                 self._state.alpha,
                 self.settings.mlx_metal_chunk_sizes,
             )
+            if self.settings.accumulate:
+                self._state.zi = zf
+        elif is_cupy_array(message.data):
+            expected, zf = self._lfilter_cupy(message.data, axis_idx, self._state.zi)
             if self.settings.accumulate:
                 self._state.zi = zf
         elif self.settings.accumulate:

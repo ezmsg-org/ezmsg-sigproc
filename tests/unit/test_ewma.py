@@ -629,3 +629,71 @@ def test_ewma_bias_correction_reused_when_not_accumulating():
 
     assert proc.state.n_seen == 0
     assert proc.state.bias_corr_for == (0, chunk)
+
+
+# --------------------------------------------------------------------------- #
+# CuPy (CUDA)                                                                 #
+# --------------------------------------------------------------------------- #
+def _cupy():
+    """CuPy, or skip when it or a CUDA device is missing."""
+    cp = pytest.importorskip("cupy")
+    try:
+        if cp.cuda.runtime.getDeviceCount() < 1:
+            pytest.skip("no CUDA device")
+    except Exception:  # noqa: BLE001 - no driver
+        pytest.skip("no CUDA device")
+    return cp
+
+
+def _stream(proc, chunks, fs, wrap):
+    outs, start = [], 0
+    for c in chunks:
+        msg = AxisArray(
+            data=wrap(c),
+            dims=["time", "ch"],
+            axes={"time": AxisArray.TimeAxis(fs=fs, offset=start / fs)},
+            key="test_ewma_cupy",
+        )
+        outs.append(proc(msg))
+        start += c.shape[0]
+    return outs
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("accumulate", [True, False])
+def test_ewma_cupy_matches_numpy_bitwise(dtype, accumulate):
+    """On CuPy the recurrence is one first-order section of ``sosfilt_cupy``: the same arithmetic as
+    scipy's ``lfilter`` in the same order, so the output, its dtype (float64, as scipy promotes
+    float32) and the state match numpy to the bit, across odd chunk sizes and the bias correction."""
+    cp = _cupy()
+    rng = np.random.default_rng(3)
+    chunks = [(rng.standard_normal((n, 37)) * 20 + 3).astype(dtype) for n in (1000, 1, 999, 7, 2500)]
+
+    def make():
+        return EWMATransformer(settings=EWMASettings(time_constant=0.05, accumulate=accumulate))
+
+    p_np, p_cp = make(), make()
+    out_np = _stream(p_np, chunks, 1000.0, lambda c: c)
+    out_cp = _stream(p_cp, chunks, 1000.0, cp.asarray)
+    assert all(isinstance(o.data, cp.ndarray) for o in out_cp)
+    y_np = np.concatenate([o.data for o in out_np])
+    y_cp = np.concatenate([cp.asnumpy(o.data) for o in out_cp])
+    assert y_cp.dtype == y_np.dtype
+    np.testing.assert_array_equal(y_cp, y_np)
+    np.testing.assert_array_equal(cp.asnumpy(p_cp.state.zi), np.asarray(p_np.state.zi))
+
+
+def test_adaptive_standard_scaler_cupy_matches_numpy_bitwise():
+    """The adaptive z-score (two EWMAs and elementwise arithmetic) is bit-identical on CuPy."""
+    cp = _cupy()
+    from ezmsg.sigproc.scaler import AdaptiveStandardScalerSettings, AdaptiveStandardScalerTransformer
+
+    rng = np.random.default_rng(4)
+    chunks = [rng.standard_normal((n, 24)) * 50 for n in (3000, 2999, 1, 3001)]
+
+    def make():
+        return AdaptiveStandardScalerTransformer(settings=AdaptiveStandardScalerSettings(time_constant=0.5))
+
+    y_np = np.concatenate([o.data for o in _stream(make(), chunks, 3000.0, lambda c: c)])
+    y_cp = np.concatenate([cp.asnumpy(o.data) for o in _stream(make(), chunks, 3000.0, cp.asarray)])
+    np.testing.assert_array_equal(y_cp, y_np)
