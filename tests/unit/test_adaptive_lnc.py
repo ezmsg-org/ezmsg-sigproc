@@ -608,6 +608,39 @@ def test_warm_start_seed_is_steady_state():
     assert np.max(np.abs(y)) < 1e-6 * 200
 
 
+def test_warm_start_seeds_the_offset():
+    """The notch passes DC, so a channel's offset must not start a transient: a pure
+    line on an offset gives just the offset from sample 0 (cold, it starts with a step)."""
+    n = WARM_N
+    k = np.arange(n)
+    w = 2.0 * np.pi * LINE_FREQ / FS
+    offset = np.array([0.0, 5000.0, -300.0])
+    x = offset + 200 * np.sin(w * k)[:, None] + 80 * np.cos(3 * w * k)[:, None]
+    kw = dict(num_harmonics=3, freq_time_constant=None)
+    warm = _stream_in_chunks(adaptive_lnc(warm_start="first_chunk", **kw), x, [n])
+    np.testing.assert_allclose(warm, np.broadcast_to(offset, x.shape), atol=1e-6 * 5000)
+    cold = _stream_in_chunks(adaptive_lnc(**kw), offset + 0 * x, [n])
+    assert np.max(np.abs(cold[:, 1] - 5000.0)) > 1.0
+
+
+def test_warm_start_offset_does_not_change_the_rest():
+    """With noise and a tracked frequency, an offset only adds itself to the output,
+    at the start of the stream and again after a gap."""
+    n = int(FS * 0.5)
+    x = _line_signal(n, 4, 2.0 * np.pi * LINE_FREQ / FS, amp=200.0, seed=35).astype(np.float64)
+    offset = np.array([0.0, 1e4, -1e4, 50.0])
+
+    def run(data):
+        proc = adaptive_lnc(num_harmonics=3, warm_start="buffered")
+        out = []
+        for segment in range(2):
+            for i in range(0, n, 300):
+                out.append(proc(replace(_make_axisarray(data[i : i + 300], i / FS), segment=segment)).data)
+        return np.concatenate(out)
+
+    np.testing.assert_allclose(run(x + offset) - offset, run(x), atol=1e-4)
+
+
 def test_warm_start_cancels_from_first_sample():
     """Line + noise at the nominal frequency: residual line over the first 100 ms
     drops from ~the full line (cold) to near the converged level (warm)."""
