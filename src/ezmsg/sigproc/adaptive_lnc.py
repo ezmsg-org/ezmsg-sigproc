@@ -199,8 +199,9 @@ class AdaptiveLNCSettings(ez.Settings):
     channel and harmonic (``sin``/``cos`` at ``k * omega`` plus a DC term) and
     the notch filter memory (``NOTCH``) or the line estimate (``SUBTRACT``) is
     set to its steady state for that line, so cancellation is near its
-    converged depth from the first output sample. No effect for
-    ``PASSTHROUGH``."""
+    converged depth from the first output sample. The notch is also seeded for
+    each channel's offset, which it passes, so an offset does not start a
+    transient. No effect for ``PASSTHROUGH``."""
 
     warm_start_duration: float = 0.1
     """Fit window in seconds for ``warm_start="buffered"`` (also the added
@@ -439,9 +440,11 @@ class AdaptiveLNCTransformer(
     def _warm_start(self, x: npt.NDArray, fs: float, n_harm: int, is_mlx: bool, xp: Any) -> None:
         """Fit the line to ``x`` (time-first) and set the canceller to its steady
         state for it. Least squares per channel of ``x`` on ``cos``/``sin`` at
-        each harmonic of ``omega`` plus DC (so an offset does not bias the fit);
-        the DC term is not seeded. Runs right after a reset, so ``phase == 0``
-        at ``x[0]``."""
+        each harmonic of ``omega`` plus DC. The notch passes DC, so its memory is
+        seeded for the offset too: otherwise a channel with one starts with a step
+        the size of the offset, which rings at every harmonic for about
+        ``adapt_time_constant``. Runs right after a reset, so ``phase == 0`` at
+        ``x[0]``."""
         st = self._state
         n = x.shape[0]
         if n < st.block_len:
@@ -460,13 +463,14 @@ class AdaptiveLNCTransformer(
             self._commit_rank1(list(P), xp)
             return
 
-        # Notch: closed-form steady-state DF-II-T memory for the fitted line, so
-        # a pure fitted line produces zero output from the first sample. Section
-        # i sees each harmonic j as phasor X_j (already shaped by sections < i):
+        # Notch: closed-form steady-state DF-II-T memory for the fitted line and
+        # offset, so a pure fitted line on an offset gives just the offset from the
+        # first sample. Section i sees each harmonic j, and the offset as j = 0
+        # (W_0 = 0), as phasor X_j (already shaped by sections < i):
         #   z1 = Re sum_j (H_i - b0) X_j,   z2 = Re sum_j (b2 - a2 H_i) X_j e^{-jW_j}
         mu = 2.0 / (self.settings.adapt_time_constant * fs)
-        e = np.exp(-1j * st.omega * k)[:, None]  # e^{-jW_j}, (n_harm, 1)
-        X = P
+        e = np.exp(-1j * st.omega * np.arange(n_harm + 1))[:, None]  # e^{-jW_j}, (1 + n_harm, 1)
+        X = np.concatenate([coef[:1], P])
         zi = np.zeros((n_harm, 2, X.shape[1]))
         for i, (b0, b1, b2, _, a1, a2) in enumerate(design_lnc_sos(st.omega, mu, n_harm)):
             H = (b0 + b1 * e + b2 * e * e) / (1.0 + a1 * e + a2 * e * e)
