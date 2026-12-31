@@ -1,5 +1,8 @@
+import warnings
+
 import numpy as np
 import pytest
+import scipy.signal
 from ezmsg.util.messages.axisarray import AxisArray
 
 from ezmsg.sigproc.butterworthfilter import ButterworthFilterSettings
@@ -256,3 +259,21 @@ def test_materialize_mode_does_not_change_values(mode):
         return np.asarray(xformer(msg).data)
 
     np.testing.assert_allclose(run(mode), run(MaterializeMode.SYNC), rtol=1e-6, atol=1e-6)
+
+
+def test_rms_bandpower_no_self_inflicted_deprecation():
+    """The internally configured window must not warn a user who set no axis."""
+    msg = _make_sinusoid(freq=5.0, duration=0.2)
+    with warnings.catch_warnings():  # not a mark: addopts disables the warnings plugin
+        warnings.simplefilter("error", FutureWarning)
+        xformer = RMSBandPowerTransformer(
+            RMSBandPowerSettings(
+                bandpass=ButterworthFilterSettings(order=4, coef_type="sos", cuton=30.0, cutoff=70.0),
+            )
+        )
+        result = xformer(msg)
+
+    sos = scipy.signal.butter(4, (30.0, 70.0), btype="bandpass", output="sos", fs=1000.0)
+    filtered = scipy.signal.sosfilt(sos, msg.data, axis=0)
+    expected = np.sqrt((filtered**2).reshape(4, 50, 2).mean(axis=1))
+    np.testing.assert_allclose(result.data, expected)

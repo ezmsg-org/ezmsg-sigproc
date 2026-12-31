@@ -15,6 +15,7 @@ from ezmsg.baseproc import (
     BaseStatefulProcessor,
     BaseTransformerUnit,
     CompositeProcessor,
+    suppress_axis_deprecation,
 )
 from ezmsg.util.messages.axisarray import AxisArray
 from ezmsg.util.messages.modify import ModifyAxisSettings, ModifyAxisTransformer
@@ -62,16 +63,18 @@ class RMSBandPowerTransformer(CompositeProcessor[RMSBandPowerSettings, AxisArray
     def _initialize_processors(
         settings: RMSBandPowerSettings,
     ) -> dict[str, BaseProcessor | BaseStatefulProcessor]:
-        procs: dict[str, BaseProcessor | BaseStatefulProcessor] = {
-            "bandpass": ButterworthFilterTransformer(settings.bandpass),
-            "square": PowTransformer(PowSettings(exponent=2.0)),
-            "window": WindowTransformer(
+        with suppress_axis_deprecation():  # the child's axis is ours, not the user's
+            window = WindowTransformer(
                 axis="time",
                 newaxis="bin",
                 window_dur=settings.bin_duration,
                 window_shift=settings.bin_duration,
                 zero_pad_until="none",
-            ),
+            )
+        procs: dict[str, BaseProcessor | BaseStatefulProcessor] = {
+            "bandpass": ButterworthFilterTransformer(settings.bandpass),
+            "square": PowTransformer(PowSettings(exponent=2.0)),
+            "window": window,
             "aggregate": AggregateTransformer(AggregateSettings(axis="time", operation=AggregationFunction.MEAN)),
             "rename": ModifyAxisTransformer(settings=ModifyAxisSettings(name_map={"bin": "time"})),
         }
