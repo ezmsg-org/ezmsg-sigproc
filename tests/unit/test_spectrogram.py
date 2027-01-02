@@ -1,3 +1,4 @@
+import asyncio
 import copy
 
 import numpy as np
@@ -184,6 +185,11 @@ def test_spectrogram_unit_suppresses_empty_windows():
                         stream_dim="time",
                     ),
                 )
+            # Terminating cancels whatever is still being processed, so wait for the output first.
+            for _ in range(500):
+                if len(received) >= 2:
+                    break
+                await asyncio.sleep(0.01)
             raise ez.NormalTermination
 
     class _Sink(ez.Unit):

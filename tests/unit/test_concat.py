@@ -103,8 +103,23 @@ class TestBuildMergedCoordinateAxis:
         assert "bank" in merged.data.dtype.names
         np.testing.assert_allclose(merged.data[0]["x"], 1.0)
         assert merged.data[1]["bank"] == 42
-        # Missing field in B gets default (0.0 for float).
-        np.testing.assert_allclose(merged.data[1]["x"], 0.0)
+        # A field missing on one side is NaN there if it is a float, else zero.
+        assert np.isnan(merged.data[1]["x"])
+        assert merged.data[0]["bank"] == 0
+
+    def test_struct_and_plain_axes_keep_their_labels(self):
+        """A plain axis is a label field, and a suffix that outgrows the field widens it (#307)."""
+        struct = CoordinateAxis(data=np.array([("a_a", 1.0)], dtype=[("label", "U3"), ("x", "f8")]), dims=["ch"])
+        plain = CoordinateAxis(data=np.array(["c"]), dims=["ch"])
+        ints = CoordinateAxis(data=np.array([7]), dims=["ch"])
+
+        def labels(a, b, relabel):
+            return list(_build_merged_coordinate_axis(a, b, relabel, "_a", "_b").data["label"])
+
+        assert labels(struct, plain, True) == ["a_a_a", "c_b"]
+        assert labels(plain, struct, True) == ["c_a", "a_a_b"]
+        assert labels(struct, plain, False) == ["a_a", "c"]
+        assert labels(struct, ints, False) == ["a_a", "7"]
 
     def test_struct_incompatible_dtypes_raises(self):
         dt_a = np.dtype([("label", "U8"), ("x", "f4")])
@@ -831,6 +846,60 @@ class TestAttrsMerge:
         assert "device" not in result.attrs
         # Warning logged.
         assert any("collides with existing struct field" in rec.message for rec in caplog.records)
+
+    def test_chained_concat_keeps_every_attr(self, caplog):
+        """An attr goes into the field an earlier Concat made for it, whichever side it is on (#307)."""
+
+        def msg(key, **attrs):
+            return _msg_with_attrs(np.ones((5, 1)), ch_labels=[key], attrs=attrs)
+
+        def concat(a, b):
+            return ConcatProcessor(ConcatSettings(axis="ch", relabel_axis=False))._concat(a, b)
+
+        ab = concat(msg("a", gain=1.0, site="x"), msg("b", gain=2.0, site="y"))
+        c = msg("c", gain=3, site="longer")
+        for result, order in ((concat(ab, c), [0, 1, 2]), (concat(c, ab), [2, 0, 1])):
+            ch = result.axes["ch"].data
+            assert list(ch["label"]) == [["a", "b", "c"][i] for i in order]
+            assert list(ch["gain"]) == [[1.0, 2.0, 3.0][i] for i in order]
+            assert list(ch["site"]) == [["x", "y", "longer"][i] for i in order]
+            assert result.attrs == {}
+        assert not caplog.records
+
+        # Whole numbers so far, then a fraction; and an input with no value at all.
+        counts = concat(msg("a", gain=1), msg("b", gain=2))
+        assert list(concat(counts, msg("c", gain=2.5)).axes["ch"].data["gain"]) == [1.0, 2.0, 2.5]
+        assert np.isnan(concat(ab, msg("c")).axes["ch"].data["gain"][2])
+
+        # A value shared by both halves of the second pair fills in each of its elements.
+        cd = concat(msg("c", gain=3.0), msg("d", gain=3.0))
+        assert list(concat(ab, cd).axes["ch"].data["gain"]) == [1.0, 2.0, 3.0, 3.0]
+
+    def test_own_field_wins_while_the_other_input_is_filled_in(self, caplog):
+        ax = CoordinateAxis(data=np.array([("A0", 1.0)], dtype=[("label", "U2"), ("gain", "f4")]), dims=["ch"])
+        proc = ConcatProcessor(ConcatSettings(axis="ch", relabel_axis=False))
+
+        def concat(gain_a, gain_b):
+            a = _msg_with_attrs(np.ones((5, 1)), ch_axis=ax, attrs={"gain": gain_a})
+            return proc._concat(a, _msg_with_attrs(np.ones((5, 1)), ch_labels=["B0"], attrs={"gain": gain_b}))
+
+        result = concat(9.0, 3.0)
+        assert list(result.axes["ch"].data["gain"]) == [1.0, 3.0]
+        assert result.axes["ch"].data.dtype["gain"] == "f4"
+        assert sum("collides" in rec.message for rec in caplog.records) == 1
+
+        # An attr equal on both inputs is filled in too, and stays an attr.
+        result = concat(9.0, 9.0)
+        assert list(result.axes["ch"].data["gain"]) == [1.0, 9.0]
+        assert result.attrs == {"gain": 9.0}
+
+        # Text cannot go into a numeric field: dropped with a warning, not turned into text.
+        caplog.clear()
+        result = concat(9.0, "high")
+        assert np.isnan(result.axes["ch"].data["gain"][1])
+        assert any("collides" in rec.message for rec in caplog.records)
+        # The input's own axis is not written to.
+        assert ax.data["gain"][0] == 1.0
 
     def test_non_struct_axis_with_promoted_field(self):
         # Starting axis is a plain string label array; promotion should convert
