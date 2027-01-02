@@ -62,6 +62,15 @@ def _build_merged_coordinate_axis(
     )
 
 
+def _as_struct(data: np.ndarray) -> np.ndarray:
+    """Return *data*, as a structured array with one ``"label"`` field if it is a plain one."""
+    if data.dtype.names is not None:
+        return data
+    out = np.zeros(len(data), dtype=[("label", data.dtype)])
+    out["label"] = data
+    return out
+
+
 def _merge_struct_axes(
     data_a: np.ndarray,
     data_b: np.ndarray,
@@ -70,59 +79,40 @@ def _merge_struct_axes(
     label_b: str,
     ref_axis: CoordinateAxis,
 ) -> CoordinateAxis:
-    """Merge two structured-dtype coordinate arrays, preserving all fields."""
-    names_a = set(data_a.dtype.names or ())
-    names_b = set(data_b.dtype.names or ())
+    """Merge two coordinate arrays, at least one of them structured, preserving all fields.
+
+    A plain array counts as a ``"label"`` field. Elements of an input that lacks a field get
+    NaN if it is a float field, else the dtype's zero value.
+    """
+    data_a, data_b = _as_struct(data_a), _as_struct(data_b)
+    names_a, names_b = data_a.dtype.names, data_b.dtype.names
+
+    # Made up front, because the suffixes can need a wider field than either input has.
+    labels = None
+    if relabel:
+        src_a = data_a["label"] if "label" in names_a else range(len(data_a))
+        src_b = data_b["label"] if "label" in names_b else range(len(data_b))
+        labels = np.array([f"{v}{label_a}" for v in src_a] + [f"{v}{label_b}" for v in src_b], dtype=str)
 
     # Build the union dtype.  Shared fields must have compatible sub-dtypes.
     union_fields: list[tuple[str, np.dtype]] = []
-    seen: set[str] = set()
+    for name in dict.fromkeys((*names_a, *names_b, *(("label",) if relabel else ()))):
+        dtypes = [d.dtype[name] for d in (data_a, data_b) if name in d.dtype.names]
+        if name == "label":
+            resolved = np.result_type(*dtypes, *([] if labels is None else [labels.dtype]))
+        else:
+            resolved = _resolve_field_dtype(name, dtypes[0], dtypes[-1])
+        union_fields.append((name, resolved))
 
-    for src_names, src_dtype in [
-        (data_a.dtype.names or (), data_a.dtype),
-        (data_b.dtype.names or (), data_b.dtype),
-    ]:
-        for name in src_names:
-            if name in seen:
-                continue
-            seen.add(name)
-            dt_a = data_a.dtype[name] if name in names_a else None
-            dt_b = data_b.dtype[name] if name in names_b else None
-            if dt_a is not None and dt_b is not None:
-                resolved = _resolve_field_dtype(name, dt_a, dt_b)
-            else:
-                resolved = dt_a if dt_a is not None else dt_b
-            union_fields.append((name, resolved))
-
-    # If relabel and "label" is not already a field, add it.
-    has_label = "label" in seen
-    if relabel and not has_label:
-        max_len = max(
-            max((len(str(i)) for i in range(len(data_a))), default=1),
-            max((len(str(i)) for i in range(len(data_b))), default=1),
-        )
-        suffix_len = max(len(label_a), len(label_b))
-        union_fields.append(("label", np.dtype(f"U{max_len + suffix_len}")))
-        has_label = True
-
-    union_dtype = np.dtype(union_fields)
-    merged = np.zeros(len(data_a) + len(data_b), dtype=union_dtype)
-
-    # Copy values from A.
-    for name in data_a.dtype.names or ():
-        merged[name][: len(data_a)] = data_a[name]
-    # Copy values from B.
-    for name in data_b.dtype.names or ():
-        merged[name][len(data_a) :] = data_b[name]
-
-    # Relabel only the "label" field.
-    if relabel and has_label:
-        for i in range(len(data_a)):
-            src = str(data_a[i]["label"]) if "label" in names_a else str(i)
-            merged[i]["label"] = src + label_a
-        for j in range(len(data_b)):
-            src = str(data_b[j]["label"]) if "label" in names_b else str(j)
-            merged[len(data_a) + j]["label"] = src + label_b
+    merged = np.zeros(len(data_a) + len(data_b), dtype=np.dtype(union_fields))
+    for data, rows in ((data_a, slice(None, len(data_a))), (data_b, slice(len(data_a), None))):
+        for name in merged.dtype.names:
+            if name in data.dtype.names:
+                merged[name][rows] = data[name]
+            elif merged.dtype[name].kind == "f":
+                merged[name][rows] = np.nan
+    if labels is not None:
+        merged["label"] = labels
 
     return CoordinateAxis(data=merged, dims=ref_axis.dims, unit=ref_axis.unit)
 
@@ -245,6 +235,25 @@ def _extend_struct_with_fields(
     return out
 
 
+def _fill_fields_from_attrs(data: np.ndarray, rows: slice, fields: frozenset[str], attrs: dict) -> np.ndarray:
+    """Write one input's *attrs* into its *rows* of the *fields* that only the other input's axis had.
+
+    Filled keys are removed from *attrs*. A field is widened if it cannot hold the value. An attr
+    that cannot go into its field (text into a numeric one) is left for the caller to report.
+    """
+    for k in fields & set(attrs):
+        v, dt = attrs[k], data.dtype[k]
+        # Anything goes into a text field, and only numbers into a numeric one.
+        if not isinstance(v, _ALLOWED_ATTR_SCALARS) or dt.kind not in ("U" if isinstance(v, str) else "biufU"):
+            continue
+        if not np.can_cast(np.min_scalar_type(v), dt):
+            dt = np.promote_types(dt, _promoted_field_dtype([v]))
+            data = data.astype([(n, dt if n == k else data.dtype[n]) for n in data.dtype.names])
+        data[k][rows] = v
+        del attrs[k]
+    return data
+
+
 def _apply_promoted_attrs(
     merged_axis: CoordinateAxis | None,
     n_a: int,
@@ -259,7 +268,8 @@ def _apply_promoted_attrs(
     If ``merged_axis`` has simple (non-structured) ``.data``, it is first
     converted to a structured array with a single ``"label"`` field.
     Keys that collide with an existing struct field are dropped with a warning
-    (the per-element field already in place wins).
+    (the per-element field already in place wins). Attrs for elements that lacked
+    the field are already in it; see :func:`_fill_fields_from_attrs`.
     """
     if not promote_a and not promote_b:
         return merged_axis
@@ -268,17 +278,16 @@ def _apply_promoted_attrs(
 
     base_data: np.ndarray | None = None
     if merged_axis is not None and merged_axis.data is not None:
-        if merged_axis.data.dtype.names is not None:
-            base_data = merged_axis.data
-        else:
-            labels = merged_axis.data
-            base_data = np.zeros(len(labels), dtype=np.dtype([("label", labels.dtype)]))
-            base_data["label"] = labels
+        base_data = _as_struct(merged_axis.data)
 
     existing_names = set(base_data.dtype.names or ()) if base_data is not None else set()
 
     new_fields: list[tuple[str, np.dtype, np.ndarray]] = []
     for k in promoted_keys:
+        a_val = promote_a.get(k, _MISSING)
+        b_val = promote_b.get(k, _MISSING)
+        if a_val is _MISSING and b_val is _MISSING:
+            continue  # already filled in
         if k in existing_names:
             logger.warning(
                 "concat: attrs key %r collides with existing struct field on %r "
@@ -287,8 +296,6 @@ def _apply_promoted_attrs(
                 concat_dim,
             )
             continue
-        a_val = promote_a.get(k, _MISSING)
-        b_val = promote_b.get(k, _MISSING)
         all_values = [a_val] * n_a + [b_val] * n_b
         dt = _promoted_field_dtype(all_values)
         sentinel = _sentinel_for_dtype(dt)
@@ -556,7 +563,9 @@ class ConcatProcessor:
 
     ``attrs`` equal on both inputs are passed through. Scalar attrs that differ
     (or are present on one side only) become per-element fields on the concat
-    axis. An equal array attr with one entry per concat-axis element raises,
+    axis. Where only the other input's axis has a field of that name already, as
+    after an earlier Concat, the attr fills in that field; an input's own field wins
+    over its attr. An equal array attr with one entry per concat-axis element raises,
     since it cannot be told apart from a whole-message value: put per-element
     metadata on the axis (a ``CoordinateAxis`` field), not in ``attrs``.
     """
@@ -714,6 +723,7 @@ class ConcatProcessor:
         # Build merged concat axis.
         ax_a = a.axes.get(concat_dim)
         ax_b = b.axes.get(concat_dim)
+        fields_a = fields_b = frozenset()
         if ax_a is not None and ax_b is not None and hasattr(ax_a, "data") and hasattr(ax_b, "data"):
             self._state.merged_concat_axis = _build_merged_coordinate_axis(
                 ax_a,
@@ -722,6 +732,7 @@ class ConcatProcessor:
                 label_a=self.settings.label_a,
                 label_b=self.settings.label_b,
             )
+            fields_a, fields_b = (frozenset(ax.data.dtype.names or ("label",)) for ax in (ax_a, ax_b))
         elif concat_dim not in a.dims and concat_dim not in b.dims:
             self._state.merged_concat_axis = CoordinateAxis(
                 data=np.asarray([self.settings.label_a, self.settings.label_b]),
@@ -744,6 +755,15 @@ class ConcatProcessor:
                     f"tell whether it describes each element or the whole message. Put per-element values "
                     f"on the {concat_dim!r} axis (a CoordinateAxis field) instead of in attrs."
                 )
+        if fields_a != fields_b:
+            merged = self._state.merged_concat_axis
+            for rows, fields, promote in (
+                (slice(None, n_a), fields_b - fields_a - {"label"}, promote_a),
+                (slice(n_a, None), fields_a - fields_b - {"label"}, promote_b),
+            ):
+                # An equal attr is filled in from a copy, as it also stays in the output's attrs.
+                for attrs in (dict(equal_attrs), promote):
+                    merged.data = _fill_fields_from_attrs(merged.data, rows, fields, attrs)
         if promote_a or promote_b:
             ref_axis = ax_a if ax_a is not None else ax_b
             self._state.merged_concat_axis = _apply_promoted_attrs(
